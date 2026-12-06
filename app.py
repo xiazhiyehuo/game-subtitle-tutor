@@ -21,12 +21,14 @@ import mss
 import cv2
 import requests
 import tkinter as tk
-from tkinter import ttk
+from tkinter import ttk, filedialog
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CFG_PATH = os.path.join(BASE_DIR, "config.json")
 GLOSSARY_PATH = os.path.join(BASE_DIR, "glossary.json")
 LOG_DIR = os.path.join(BASE_DIR, "notes")
+CACHE_PATH = os.path.join(BASE_DIR, "translation_cache.json")
+SCRIPT_PATH = os.path.join(BASE_DIR, "剧情原文.txt")
 
 BG = "#0c1016"
 SRC_FG = "#c3ccd8"
@@ -97,6 +99,11 @@ BLACKLIST = re.compile(
 )
 BAD_SUB = ("抵制不良游戏", "拒绝盗版", "适度游戏", "沉迷游戏", "合理安排时间",
            "健康游戏忠告", "开局登录送", "正版", "千抽", "赛年", "限时活动")
+UI_NOISE = ("此电脑", "迅雷下载", "选择单个文件", "共享云内容", "本地磁盘",
+            "文件资源管理器", "新建文件夹", "控制面板", "任务栏", "开始菜单",
+            "应用商店", "Windows 更新", "登录选项", "隐私和安全性",
+            "网络和 Internet", "时间和语言", "存储设置", "电源和睡眠",
+            "显示设置", "声音设置", "通知和操作", "投影到此电脑", "远程桌面")
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
 DEFAULT_GLOSSARY = {
@@ -429,6 +436,37 @@ def save_cfg(cfg):
     try:
         with open(CFG_PATH, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def norm_key(text):
+    return re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]", "", text or "")
+
+
+def load_cache():
+    if not os.path.exists(CACHE_PATH):
+        return {}
+    try:
+        with open(CACHE_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        entries = data.get("entries") if isinstance(data, dict) else None
+        if isinstance(entries, dict):
+            return entries
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {}
+
+
+def save_cache(entries):
+    try:
+        tmp = CACHE_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "entries": entries}, f,
+                      ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, CACHE_PATH)
     except Exception:
         pass
 
@@ -772,7 +810,7 @@ class Bar:
             font=("Microsoft YaHei UI", 9),
         )
         self.status.pack(side="left", padx=(0, 8))
-        for w in (self.handle, self.win, f, self.status):
+        for w in (self.handle, f, self.status):
             w.bind("<ButtonPress-1>", self._start_move)
             w.bind("<B1-Motion>", self._move)
             w.bind("<ButtonRelease-1>", self._end_move)
@@ -793,6 +831,7 @@ class Bar:
         mk("位置", app.cycle_anchor)
         self.drag_btn = mk("移动", app.toggle_drag)
         mk("副屏", app.move_to_next_monitor)
+        mk("预处理", app.open_preprocess)
         mk("复习", app.open_review)
         mk("词本", app.open_log)
         mk("×", app.quit)
@@ -1205,6 +1244,209 @@ class ReviewWindow:
             pass
 
 
+class PreprocessWindow:
+    """剧情文本批量预处理：导入/粘贴 → 批量翻译 → 写入缓存。"""
+
+    def __init__(self, root, app):
+        self.app = app
+        self.win = tk.Toplevel(root)
+        self.win.title("剧情预处理")
+        self.win.geometry("760x560")
+        self.win.configure(bg=BG)
+        self.win.attributes("-topmost", True)
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+        self.win.after(120, self.win.lift)
+        self.stop_flag = False
+        self.running = False
+        self.was_paused = False
+
+        head = tk.Frame(self.win, bg=BG)
+        head.pack(fill="x", padx=12, pady=(12, 4))
+        tk.Label(head, text="剧情预处理", bg=BG, fg=EN_FG,
+                 font=("Microsoft YaHei UI", 12, "bold")).pack(anchor="w")
+        tk.Label(
+            head,
+            text="每行一句。已缓存的句子自动跳过；预处理期间会暂停实时翻译。",
+            bg=BG, fg=NOTE_FG, font=("Microsoft YaHei UI", 9),
+        ).pack(anchor="w", pady=(2, 0))
+
+        def btn(parent, text, cmd):
+            return tk.Button(
+                parent, text=text, command=cmd, relief="flat", bd=0,
+                bg="#1f2937", fg="#dbe4ee", activebackground="#2b3a4d",
+                activeforeground="#ffffff", padx=10, pady=4,
+                font=("Microsoft YaHei UI", 9),
+            )
+
+        tools = tk.Frame(self.win, bg=BG)
+        tools.pack(fill="x", padx=12, pady=(6, 4))
+        self.collect_btn = btn(tools, "开始采集（只存原文，不翻译）", self.toggle_collect)
+        self.collect_btn.pack(side="left")
+        tk.Label(tools, text="采集写入 剧情原文.txt", bg=BG, fg=NOTE_FG,
+                 font=("Microsoft YaHei UI", 9)).pack(side="left", padx=8)
+
+        body = tk.Frame(self.win, bg=BG)
+        body.pack(fill="both", expand=True, padx=12)
+        self.text = tk.Text(
+            body, wrap="word", undo=True, bg="#111820", fg="#dbe4ee",
+            insertbackground="#ffffff", relief="flat", padx=8, pady=8,
+            font=("Microsoft YaHei UI", 10),
+        )
+        sb = ttk.Scrollbar(body, command=self.text.yview)
+        self.text.configure(yscrollcommand=sb.set)
+        self.text.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        foot = tk.Frame(self.win, bg=BG)
+        foot.pack(fill="x", padx=12, pady=8)
+        btn(foot, "导入 txt", self.import_txt).pack(side="left")
+        self.start_btn = btn(foot, "开始预处理", self.start)
+        self.start_btn.pack(side="left", padx=6)
+        self.stop_btn = btn(foot, "停止", self.stop)
+        self.stop_btn.configure(state="disabled")
+        self.stop_btn.pack(side="left")
+        btn(foot, "关闭", self.close).pack(side="right")
+
+        self.progress = tk.Label(
+            self.win, text="0 / 0", bg=BG, fg="#8fd18f", anchor="w",
+            font=("Microsoft YaHei UI", 9),
+        )
+        self.progress.pack(fill="x", padx=12, pady=(0, 10))
+
+    def toggle_collect(self):
+        on = not self.app.collecting
+        self.app.set_collecting(on)
+        self.collect_btn.configure(
+            text="停止采集" if on else "开始采集（只存原文，不翻译）"
+        )
+        if on:
+            self.progress.configure(text="采集剧情中：播剧情/回放，字幕会自动存进 剧情原文.txt")
+
+    def import_txt(self):
+        path = filedialog.askopenfilename(
+            parent=self.win, title="选择剧情文本",
+            filetypes=[("文本文件", "*.txt"), ("所有文件", "*.*")],
+        )
+        if not path:
+            return
+        content = None
+        for enc in ("utf-8", "utf-8-sig", "gbk", "gb18030"):
+            try:
+                with open(path, "r", encoding=enc) as f:
+                    content = f.read()
+                break
+            except Exception:
+                continue
+        if content is None:
+            self.progress.configure(text="读取失败：编码不支持")
+            return
+        self.text.delete("1.0", "end")
+        self.text.insert("1.0", content)
+        self.progress.configure(text=f"已导入 {len(content.splitlines())} 行")
+
+    def start(self):
+        if self.running:
+            return
+        raw = self.text.get("1.0", "end")
+        lines = []
+        seen = set()
+        for line in raw.splitlines():
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            if len(CJK_RE.findall(s)) < 2 or len(s) > 120:
+                continue
+            key = norm_key(s)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            lines.append(s)
+        if not lines:
+            self.progress.configure(text="没有可处理的句子")
+            return
+        self.running = True
+        self.stop_flag = False
+        self.was_paused = self.app.paused
+        self.app.paused = True
+        self.start_btn.configure(state="disabled")
+        self.stop_btn.configure(state="normal")
+        self.progress.configure(text=f"0 / {len(lines)}")
+        self.app.bar.set_status("预处理中…")
+        threading.Thread(target=self._run, args=(lines,), daemon=True).start()
+
+    def _run(self, lines):
+        total = len(lines)
+        added = skipped = errors = 0
+        done = 0
+        last_error = ""
+        for i, s in enumerate(lines, 1):
+            if self.stop_flag:
+                break
+            key = norm_key(s)
+            if self.app.cache_get(key):
+                skipped += 1
+            else:
+                try:
+                    data = self.app.translator.translate(s)
+                    data["analysis"] = analyze_english(
+                        data.get("en", ""), data.get("verbs")
+                    )
+                    self.app.cache_put(key, s, data, persist=False)
+                    added += 1
+                except Exception as e:
+                    errors += 1
+                    last_error = str(e)
+            done = i
+            if i % 10 == 0:
+                self.app.save_cache()
+                self.app.ui_q.put(
+                    ("pre_progress", (i, total, added, skipped, errors))
+                )
+        self.app.save_cache()
+        self.app.ui_q.put(
+            ("pre_progress", (done, total, added, skipped, errors))
+        )
+        self.app.ui_q.put(
+            ("pre_done", (added, skipped, errors, self.stop_flag, last_error))
+        )
+
+    def set_progress(self, done, total, added, skipped, errors):
+        self.progress.configure(
+            text=f"{done}/{total}　新增 {added}　跳过 {skipped}　失败 {errors}"
+        )
+
+    def finished(self, added, skipped, errors, stopped, last_error=""):
+        self.running = False
+        self.stop_flag = False
+        self.start_btn.configure(state="normal")
+        self.stop_btn.configure(state="disabled")
+        self.app.paused = self.was_paused
+        if stopped:
+            msg = f"已停止：新增 {added}，跳过 {skipped}，失败 {errors}"
+        else:
+            msg = f"完成：新增 {added}，跳过 {skipped}，失败 {errors}"
+        if errors and last_error:
+            msg += f"（最近错误：{last_error[:60]}）"
+        self.progress.configure(text=msg)
+
+    def stop(self):
+        self.stop_flag = True
+        self.progress.configure(text="正在停止…")
+
+    def close(self):
+        self.stop_flag = True
+        if self.running:
+            self.app.paused = self.was_paused
+        if self.app.collecting:
+            self.app.set_collecting(False)
+        self.app.pre = None
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -1218,6 +1460,11 @@ class App:
         self.job_q = queue.Queue(maxsize=1)
         self.ui_q = queue.Queue()
         self.review = None
+        self.pre = None
+        self.cache_lock = threading.Lock()
+        self.cache = load_cache()
+        self.collecting = False
+        self.collected_keys = set()
 
         self.overlay = Overlay(root, self)
         self.bar = Bar(root, self)
@@ -1289,7 +1536,10 @@ class App:
                     prev_small = small
                     text0 = self.ocr.read(frame)
                     if self.is_dialogue(text0):
-                        self.submit(text0)
+                        if self.collecting:
+                            self.collect(text0)
+                        else:
+                            self.submit(text0)
                     time.sleep(interval)
                     continue
                 diff = float(
@@ -1329,7 +1579,10 @@ class App:
                     dirty = False
                     stable = 0
                     if self.is_dialogue(text):
-                        self.submit(text)
+                        if self.collecting:
+                            self.collect(text)
+                        else:
+                            self.submit(text)
                 time.sleep(interval)
 
     @staticmethod
@@ -1341,15 +1594,118 @@ class App:
             return False
         if any(b in text for b in BAD_SUB):
             return False
+        if any(b in text for b in UI_NOISE):
+            return False
         return not BLACKLIST.match(text.strip())
 
+    # ---------- 缓存 / 剧情采集 ----------
+    def cache_get(self, key):
+        with self.cache_lock:
+            item = self.cache.get(key)
+            if not item or not item.get("en"):
+                return None
+            out = dict(item)
+            out["notes"] = list(item.get("notes") or [])
+            out["verbs"] = list(item.get("verbs") or [])
+            out["terms"] = list(item.get("terms") or [])
+            out["analysis"] = dict(item.get("analysis") or {})
+            out["_cached"] = True
+            out["_logged"] = bool(item.get("logged"))
+        if not out["analysis"]:
+            out["analysis"] = analyze_english(out.get("en", ""), out.get("verbs"))
+        return out
+
+    def cache_put(self, key, src, data, persist=True):
+        if not key or not data.get("en"):
+            return
+        entry = {
+            "src": src,
+            "en": data.get("en", ""),
+            "notes": list(data.get("notes") or []),
+            "verbs": list(data.get("verbs") or []),
+            "terms": list(data.get("terms") or []),
+            "analysis": dict(data.get("analysis") or {}),
+            "logged": False,
+        }
+        with self.cache_lock:
+            self.cache[key] = entry
+            if persist:
+                save_cache(self.cache)
+
+    def cache_mark_logged(self, key):
+        with self.cache_lock:
+            item = self.cache.get(key)
+            if item and not item.get("logged"):
+                item["logged"] = True
+                save_cache(self.cache)
+
+    def save_cache(self):
+        with self.cache_lock:
+            save_cache(self.cache)
+
+    def collect(self, text):
+        text = (text or "").strip()
+        if not text:
+            return
+        key = norm_key(text)
+        if not key or key in self.collected_keys:
+            return
+        if self.last_norm and difflib.SequenceMatcher(None, key, self.last_norm).ratio() > 0.90:
+            return
+        self.last_norm = key
+        self.collected_keys.add(key)
+        try:
+            first = not os.path.exists(SCRIPT_PATH)
+            with open(SCRIPT_PATH, "a", encoding="utf-8") as f:
+                if first:
+                    f.write("# 剧情原文（OCR 采集）\n\n")
+                f.write(text + "\n")
+        except Exception:
+            return
+        self.ui_q.put(("status", f"采集中… 已存 {len(self.collected_keys)} 句"))
+
+    def set_collecting(self, enabled):
+        self.collecting = bool(enabled)
+        if self.collecting:
+            self.collected_keys = set()
+            try:
+                with open(SCRIPT_PATH, "r", encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line or line.startswith("#"):
+                            continue
+                        key = norm_key(line)
+                        if key:
+                            self.collected_keys.add(key)
+            except Exception:
+                pass
+            self.last_norm = ""
+            self.bar.set_status(f"采集剧情中… 已有 {len(self.collected_keys)} 句")
+        else:
+            self.last_norm = ""
+            self.bar.set_status(f"采集结束：{len(self.collected_keys)} 句")
+
+    def open_preprocess(self):
+        try:
+            if self.pre is not None and self.pre.win.winfo_exists():
+                self.pre.win.deiconify()
+                self.pre.win.lift()
+                return
+        except Exception:
+            pass
+        self.pre = PreprocessWindow(self.root, self)
+
     def submit(self, text):
-        norm = re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]", "", text)
+        norm = norm_key(text)
         if not norm:
             return
         if self.last_norm and difflib.SequenceMatcher(None, norm, self.last_norm).ratio() > 0.90:
             return
         self.last_norm = norm
+        cached = self.cache_get(norm)
+        if cached:
+            self.ui_q.put(("result", (text, cached)))
+            return
         try:
             self.job_q.put_nowait(text)
         except queue.Full:
@@ -1372,6 +1728,8 @@ class App:
             try:
                 data = self.translator.translate(text)
                 data["analysis"] = analyze_english(data.get("en", ""), data.get("verbs"))
+                if re.search(r"[。！？!?…][\"'”’」』]?$", text.strip()):
+                    self.cache_put(norm_key(text), text, data)
                 self.ui_q.put(("result", (text, data)))
             except Exception as e:
                 self.ui_q.put(("error", str(e)))
@@ -1386,13 +1744,25 @@ class App:
             if kind == "result":
                 src, data = payload
                 self.overlay.show(src, data)
-                self.log(src, data)
-                self.bar.set_status("监听中")
+                if not data.get("_cached") or not data.get("_logged"):
+                    self.log(src, data)
+                    self.cache_mark_logged(norm_key(src))
+                if data.get("_cached"):
+                    self.bar.set_status("缓存命中")
+                else:
+                    self.bar.set_status("监听中")
             elif kind == "error":
                 self.overlay.show_error(str(payload))
                 self.bar.set_status("模型错误")
             elif kind == "status":
                 self.bar.set_status(str(payload))
+            elif kind == "pre_progress":
+                if self.pre is not None:
+                    self.pre.set_progress(*payload)
+            elif kind == "pre_done":
+                if self.pre is not None:
+                    self.pre.finished(*payload)
+                    self.paused = self.pre.was_paused
         self.root.after(120, self.drain_ui)
 
     # ---------- 生词本 ----------
