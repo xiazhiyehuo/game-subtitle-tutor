@@ -1,0 +1,13 @@
+{
+  "region": null,
+  "model": "qwen2.5:7b-instruct",
+  "ollama": "http://127.0.0.1:11434",
+  "font_size": 17,
+  "note_size": 12,
+  "opacity": 0.9,
+  "anchor": "above",
+  "free_x": null,
+  "free_y": null,
+  "show_notes": true,
+  "interval": 0.3
+}

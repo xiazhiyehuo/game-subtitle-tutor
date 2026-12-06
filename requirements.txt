@@ -1,0 +1,6 @@
+mss>=9.0.0,<11
+rapidocr-onnxruntime==1.4.4
+opencv-python>=4.8,<6
+numpy>=1.24,<3
+requests>=2.31,<3
+onnxruntime>=1.16,<2

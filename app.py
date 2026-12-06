@@ -1,0 +1,1491 @@
+# -*- coding: utf-8 -*-
+"""
+Game Subtitle Tutor - 屏幕字幕 OCR + 本地大模型翻译/语法解析
+无需在线 API Key，全部在本机完成。
+"""
+import os
+import sys
+import json
+import re
+import time
+import queue
+import ctypes
+import random
+import hashlib
+import difflib
+import threading
+from datetime import datetime
+
+import numpy as np
+import mss
+import cv2
+import requests
+import tkinter as tk
+from tkinter import ttk
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CFG_PATH = os.path.join(BASE_DIR, "config.json")
+GLOSSARY_PATH = os.path.join(BASE_DIR, "glossary.json")
+LOG_DIR = os.path.join(BASE_DIR, "notes")
+
+BG = "#0c1016"
+SRC_FG = "#c3ccd8"
+EN_FG = "#ffffff"
+NOTE_FG = "#9fb3c8"
+ERR_FG = "#ff9a9a"
+
+DEFAULT_CFG = {
+    "region": None,
+    "model": "qwen2.5:7b-instruct",
+    "ollama": "http://127.0.0.1:11434",
+    "font_size": 17,
+    "note_size": 12,
+    "opacity": 0.90,
+    "anchor": "above",
+    "free_x": None,
+    "free_y": None,
+    "show_notes": True,
+    "interval": 0.30,
+}
+
+def load_glossary():
+    """术语表：内置常用词 + 同目录 glossary.json（可选，用户自己加）。"""
+    g = dict(DEFAULT_GLOSSARY)
+    if os.path.exists(GLOSSARY_PATH):
+        try:
+            with open(GLOSSARY_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                for k, v in data.items():
+                    if str(k).strip() and str(v).strip():
+                        g[str(k).strip()] = str(v).strip()
+        except Exception:
+            pass
+    return g
+
+
+def system_prompt(glossary):
+    terms = "；".join(f"{k}={v}" for k, v in glossary.items()) or "（无）"
+    return (
+        "你是游戏字幕的英语学习助手。用户给你一句游戏简体中文台词。\n"
+        "请完成：\n"
+        "1. 忠实翻译成英文：意思准确、语序自然，但不要添加原文没有的信息、从句或比喻；"
+        "原文是名词短语或省略句时，译文保持同样结构，不要补成完整句子。\n"
+        "2. 写 2-3 条“中文片段 → 英文对应”的对照，对照必须来自译文实际用词；"
+        "只做词汇/短语对照，不要解释语法。\n"
+        "3. verbs：按原文顺序列出句中的动词和助动词，照抄原文形式，例如 "
+        "[\"are\", \"advancing\", \"must\", \"evacuate\"]；名词、形容词不算。\n"
+        "4. terms 只列术语表里出现的专有名词，表外的不列。\n"
+        f"【术语表】{terms}\n"
+        "只输出 JSON，格式："
+        '{"en": "...", "notes": ["中文片段 → 英文对应", "..."], '
+        '"verbs": ["are", "advancing"], "terms": [{"cn": "...", "en": "..."}]}\n'
+        "示例输入：指挥官，敌人正在向避难所推进。\n"
+        "示例输出："
+        '{"en": "Commander, the enemies are advancing towards the shelter.", '
+        '"notes": ["指挥官 → Commander", "敌人 → the enemies", '
+        '"正在向避难所推进 → are advancing towards the shelter"], '
+        '"verbs": ["are", "advancing"], '
+        '"terms": [{"cn": "指挥官", "en": "Commander"}]}'
+    )
+
+
+BLACKLIST = re.compile(
+    r"^(跳过|跳过剧情|自动|自动播放|隐藏|显示|回顾|加入书签|继续|点击.*继续|开始战斗|战斗胜利|行动失败)$"
+)
+BAD_SUB = ("抵制不良游戏", "拒绝盗版", "适度游戏", "沉迷游戏", "合理安排时间",
+           "健康游戏忠告", "开局登录送", "正版", "千抽", "赛年", "限时活动")
+CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+DEFAULT_GLOSSARY = {
+    "指挥官": "Commander",
+    "感染体": "the Infected",
+    "构造体": "Construct",
+    "保育区": "Nurture Zone",
+    "避难所": "Shelter",
+}
+
+
+# ---------------- 英文语法小工具（规则版，不依赖大模型） ----------------
+AUX_BE = {"am", "is", "are", "was", "were", "be", "been", "being"}
+AUX_HAVE = {"have", "has", "had", "having"}
+MODALS = {"will", "would", "shall", "should", "can", "could", "may", "might", "must"}
+
+VERBS = set("""
+be have do say go come make take give get see know think tell find become begin run hold keep stand
+understand lose meet pay send build break bring buy catch choose drive eat fall feel fight fly forget
+grow hear hit hurt lead let lie light mean put read ride rise sell set shoot show shut sing sit sleep
+speak spend spread steal strike swim teach throw wake wear win write withdraw creep draw flee
+evacuate advance retreat devour linger cross consume swallow protect survive destroy infect corrupt
+awaken escape rescue save defend attack pursue capture release arrive return leave stay wait hurry
+move reach enter open close lock fire kill die live breathe remember love fear hope believe trust
+need want try fail search look watch listen touch carry receive fix clean wash cook drink walk jump
+climb travel follow guide hide cover turn change remain seem appear happen exist belong decide plan
+prepare promise refuse accept allow order command warn explain describe report announce confirm deny
+admit agree argue discuss join repeat finish continue start stop end rise sink hang drop lift push
+pull drag beat shake spin roll slide slip bend twist grab seize grasp point wave nod smile laugh cry
+scream shout whisper sigh inhale exhale perish wound heal cure invade occupy free bind tie cut tear
+burn freeze melt flow pour fill empty float
+spill drench scatter echo shine glow fade tremble shatter collapse crumble rot decay
+""".split())
+
+IRREG = {
+    "be": ("was", "been"), "have": ("had", "had"), "do": ("did", "done"),
+    "say": ("said", "said"), "go": ("went", "gone"), "come": ("came", "come"),
+    "make": ("made", "made"), "take": ("took", "taken"), "give": ("gave", "given"),
+    "get": ("got", "got"), "see": ("saw", "seen"), "know": ("knew", "known"),
+    "think": ("thought", "thought"), "tell": ("told", "told"), "find": ("found", "found"),
+    "become": ("became", "become"), "begin": ("began", "begun"), "run": ("ran", "run"),
+    "hold": ("held", "held"), "keep": ("kept", "kept"), "stand": ("stood", "stood"),
+    "understand": ("understood", "understood"), "lose": ("lost", "lost"),
+    "meet": ("met", "met"), "pay": ("paid", "paid"), "send": ("sent", "sent"),
+    "build": ("built", "built"), "break": ("broke", "broken"), "bring": ("brought", "brought"),
+    "buy": ("bought", "bought"), "catch": ("caught", "caught"), "choose": ("chose", "chosen"),
+    "drive": ("drove", "driven"), "eat": ("ate", "eaten"), "fall": ("fell", "fallen"),
+    "feel": ("felt", "felt"), "fight": ("fought", "fought"), "fly": ("flew", "flown"),
+    "forget": ("forgot", "forgotten"), "grow": ("grew", "grown"), "hear": ("heard", "heard"),
+    "hit": ("hit", "hit"), "hurt": ("hurt", "hurt"), "lead": ("led", "led"),
+    "let": ("let", "let"), "lie": ("lay", "lain"), "light": ("lit", "lit"),
+    "mean": ("meant", "meant"), "put": ("put", "put"), "read": ("read", "read"),
+    "ride": ("rode", "ridden"), "rise": ("rose", "risen"), "sell": ("sold", "sold"),
+    "set": ("set", "set"), "shoot": ("shot", "shot"), "show": ("showed", "shown"),
+    "shut": ("shut", "shut"), "sing": ("sang", "sung"), "sit": ("sat", "sat"),
+    "sleep": ("slept", "slept"), "speak": ("spoke", "spoken"), "spend": ("spent", "spent"),
+    "spread": ("spread", "spread"), "steal": ("stole", "stolen"), "strike": ("struck", "struck"),
+    "swim": ("swam", "swum"), "teach": ("taught", "taught"), "throw": ("threw", "thrown"),
+    "wake": ("woke", "woken"), "wear": ("wore", "worn"), "win": ("won", "won"),
+    "write": ("wrote", "written"), "withdraw": ("withdrew", "withdrawn"),
+    "creep": ("crept", "crept"), "draw": ("drew", "drawn"), "flee": ("fled", "fled"),
+    "leave": ("left", "left"),
+}
+IRREG_REV = {}
+for _b, (_p, _pp) in IRREG.items():
+    IRREG_REV.setdefault(_p, (_b, "过去式"))
+    IRREG_REV.setdefault(_pp, (_b, "过去分词"))
+    VERBS.add(_b)
+
+
+def _guess_base(w):
+    cands = []
+    if w.endswith("ied") and len(w) > 4:
+        cands.append((w[:-3] + "y", "过去式/过去分词"))
+    if w.endswith("ed") and len(w) > 3:
+        cands.append((w[:-2], "过去式/过去分词"))
+        cands.append((w[:-1], "过去式/过去分词"))
+        if len(w) > 4 and w[-3] == w[-4]:
+            cands.append((w[:-3], "过去式/过去分词"))
+    if w.endswith("ing") and len(w) > 4:
+        cands.append((w[:-3], "现在分词"))
+        cands.append((w[:-3] + "e", "现在分词"))
+        if len(w) > 5 and w[-4] == w[-5]:
+            cands.append((w[:-4], "现在分词"))
+    if w.endswith("ies") and len(w) > 4:
+        cands.append((w[:-3] + "y", "第三人称单数"))
+    if w.endswith("es") and len(w) > 3:
+        cands.append((w[:-2], "第三人称单数"))
+    if w.endswith("s") and not w.endswith("ss") and len(w) > 2:
+        cands.append((w[:-1], "第三人称单数"))
+    for base, form in cands:
+        if base in VERBS and base != w:
+            return base, form
+    return None
+
+
+def analyze_english(sentence, verb_words=None):
+    """从英文句子中提取时态、语态、动词原形。纯规则，不调用模型。
+    verb_words: 模型给出的句中动词/助动词（原样），用于避免把名词误判为动词。"""
+    tokens = re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)?", sentence or "")
+    low = [t.lower() for t in tokens]
+    n = len(tokens)
+    if n == 0:
+        return {"tense": "", "verbs": [], "voice": ""}
+    allowed = set(str(v).lower() for v in (verb_words or []) if str(v).strip())
+    strict = verb_words is not None
+    allowed_bases = set(allowed)
+    for _w in list(allowed):
+        _p = _guess_base(_w)
+        if _p:
+            allowed_bases.add(_p[0])
+
+    def _allowed(lw):
+        if lw in allowed:
+            return True
+        _p = _guess_base(lw)
+        return bool(_p and _p[0] in allowed_bases)
+
+    def _naive(lw):
+        """模型认定是动词但词表里没有时的兜底，按词尾猜原形和形态。"""
+        if lw.endswith("ied") and len(lw) > 4:
+            return lw[:-3] + "y", "过去式"
+        if lw.endswith("ed") and len(lw) > 3:
+            if lw[:-2] in VERBS:
+                return lw[:-2], "过去式"
+            if lw[:-1].endswith("e"):
+                return lw[:-1], "过去式"
+            return lw[:-2], "过去式"
+        if lw.endswith("ing") and len(lw) > 4:
+            return lw[:-3], "现在分词"
+        if lw.endswith("s") and not lw.endswith("ss") and len(lw) > 2:
+            return lw[:-1], "第三人称单数"
+        return lw, "原形"
+    # 片段判断：整句以介词开头、没有助动词/情态动词、也没有主语代词，
+    # 多半是"介词短语 + 名词 + 分词"的旁白片段（如 atop the building drenched in cries）。
+    FRAG_START = {"at", "in", "on", "under", "with", "without", "from", "through",
+                  "across", "beneath", "above", "below", "inside", "outside", "after",
+                  "before", "during", "among", "over", "to", "of", "by", "for", "into",
+                  "onto", "upon", "within", "beyond", "behind"}
+    SUBJ_PRON = {"i", "you", "he", "she", "it", "we", "they", "this", "that",
+                 "these", "those", "there", "who", "which"}
+    fragment_mode = (
+        low[0] in FRAG_START
+        and not any(w in AUX_BE or w in AUX_HAVE or w in MODALS for w in low)
+        and not any(w in SUBJ_PRON for w in low)
+    )
+
+    items = []  # (index, surface, base, form)
+    for i, w in enumerate(tokens):
+        lw = low[i]
+        if lw in AUX_BE:
+            items.append((i, w, "be", "助动词"))
+        elif lw in AUX_HAVE:
+            items.append((i, w, "have", "助动词"))
+        elif lw in MODALS:
+            items.append((i, w, lw, "情态动词"))
+        elif strict and not _allowed(lw):
+            continue
+        elif i > 0 and w[:1].isupper():
+            # 句中大写词多为专有名词（如 the Corrupted），不当动词处理
+            continue
+        elif lw in IRREG_REV:
+            base, form = IRREG_REV[lw]
+            prev = low[max(0, i - 4):i]
+            if any(p in ("have", "has", "had", "be", "been", "is", "are", "was", "were") for p in prev):
+                form = "过去分词"
+            elif fragment_mode and form in ("过去式", "过去分词"):
+                form = "过去分词·作定语"
+            items.append((i, w, base, form))
+        else:
+            parsed = _guess_base(lw)
+            if parsed:
+                base, form = parsed
+                if form.startswith("过去式"):
+                    prev = low[max(0, i - 4):i]
+                    if any(p in ("have", "has", "had", "be", "been", "is", "are", "was", "were") for p in prev):
+                        form = "过去分词"
+                    elif fragment_mode:
+                        form = "过去分词·作定语"
+                    else:
+                        form = "过去式"
+                items.append((i, w, base, form))
+            elif lw in VERBS:
+                items.append((i, w, lw, "原形"))
+            elif strict and _allowed(lw):
+                base, form = _naive(lw)
+                if form in ("过去式", "过去分词"):
+                    prev = low[max(0, i - 4):i]
+                    if any(p in ("have", "has", "had", "be", "been", "is", "are", "was", "were") for p in prev):
+                        form = "过去分词"
+                    elif fragment_mode:
+                        form = "过去分词·作定语"
+                items.append((i, w, base, form))
+
+    # 片段里模型常不列分词，补一层：-ed/-ing 且后面紧跟介词、前面不是限定词的，按分词定语收进来
+    if fragment_mode:
+        PREPS = {"in", "with", "by", "on", "at", "from", "of", "over", "under",
+                 "across", "through", "around", "beneath", "above", "below"}
+        DETS = {"the", "a", "an", "this", "that", "these", "those", "my", "your",
+                "his", "her", "its", "our", "their"}
+        have = {it[0] for it in items}
+        for i, w in enumerate(tokens):
+            if i in have:
+                continue
+            lw = low[i]
+            nxt = low[i + 1] if i + 1 < n else ""
+            prev = low[i - 1] if i > 0 else ""
+            if nxt not in PREPS or prev in DETS:
+                continue
+            if not (lw.endswith("ed") or lw.endswith("ing")):
+                continue
+            parsed = _guess_base(lw)
+            if not parsed:
+                continue
+            base, form = parsed
+            form = "过去分词·作定语" if form.startswith("过去") else "现在分词·作定语"
+            items.append((i, w, base, form))
+
+    imap = {it[0]: it for it in items}
+
+    def next_item(idx, pred, span=4):
+        for j in range(idx + 1, min(idx + 1 + span, n)):
+            if j in imap and pred(imap[j]):
+                return j
+        return None
+
+    tenses = []
+    voice = "主动"
+    # 完成时
+    for i, lw in enumerate(low):
+        if lw in ("have", "has", "had"):
+            j = None
+            for k in range(i + 1, min(i + 5, n)):
+                it = imap.get(k)
+                if it and it[3] == "过去分词":
+                    j = k
+                    break
+            if j is not None:
+                tenses.append("现在完成时（%s + 过去分词）" % lw if lw in ("have", "has")
+                              else "过去完成时（had + 过去分词）")
+    # 进行时
+    for i, lw in enumerate(low):
+        if lw in AUX_BE:
+            j = next_item(i, lambda it: it[3] == "现在分词")
+            if j is not None:
+                tenses.append("现在进行时（%s + 现在分词）" % lw if lw in ("am", "is", "are")
+                              else "过去进行时（%s + 现在分词）" % lw)
+    # 只有分词、没有助动词的片段：分词不是谓语，别标成进行时
+    if fragment_mode:
+        tenses = [t for t in tenses if "进行时" not in t]
+    # 将来时
+    if any(w in ("will", "shall") for w in low):
+        tenses.append("一般将来时（will/shall + 动词原形）")
+    # 被动
+    for i, lw in enumerate(low):
+        if lw in AUX_BE:
+            if next_item(i, lambda it: it[3] == "过去分词") is not None:
+                voice = "被动"
+                break
+    # be 的过去式 + 过去分词：一般过去时的被动
+    for i, lw in enumerate(low):
+        if lw in ("was", "were"):
+            if next_item(i, lambda it: it[3] == "过去分词") is not None:
+                tenses.append("一般过去时（was/were + 过去分词，被动）")
+                break
+    # 一般过去时
+    if any(it[3] == "过去式" for it in items):
+        tenses.append("一般过去时（动词用过去式）")
+    has_finite = any(it[3] in ("原形", "第三人称单数", "过去式", "情态动词", "助动词") for it in items)
+    if not tenses:
+        tenses.append("一般现在时" if has_finite else "无明显谓语（句子片段）")
+    tenses = list(dict.fromkeys(tenses))
+
+    shown = []
+    seen = set()
+    for _, surface, base, form in items:
+        key = (base, form)
+        if key in seen:
+            continue
+        seen.add(key)
+        if form == "原形":
+            shown.append("%s（原形）" % base)
+        elif form == "情态动词":
+            shown.append("%s（情态动词）" % base)
+        elif form == "助动词":
+            if base == surface.lower():
+                shown.append("%s（助动词）" % surface)
+            else:
+                shown.append("%s → %s（助动词）" % (base, surface))
+        else:
+            shown.append("%s → %s（%s）" % (base, surface, form))
+        if len(shown) >= 5:
+            break
+
+    return {"tense": "；".join(tenses), "verbs": shown, "voice": voice}
+
+
+def set_dpi_aware():
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def virtual_screen():
+    """整个虚拟桌面（含副屏）的物理像素范围：x, y, w, h。"""
+    u = ctypes.windll.user32
+    try:
+        return (u.GetSystemMetrics(76), u.GetSystemMetrics(77),
+                u.GetSystemMetrics(78), u.GetSystemMetrics(79))
+    except Exception:
+        return (0, 0, u.GetSystemMetrics(0), u.GetSystemMetrics(1))
+
+
+def load_cfg():
+    cfg = dict(DEFAULT_CFG)
+    if os.path.exists(CFG_PATH):
+        try:
+            with open(CFG_PATH, "r", encoding="utf-8") as f:
+                cfg.update(json.load(f))
+        except Exception:
+            pass
+    return cfg
+
+
+def save_cfg(cfg):
+    try:
+        with open(CFG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def parse_json_reply(s):
+    s = (s or "").strip()
+    if s.startswith("```"):
+        s = re.sub(r"^```[a-zA-Z]*\s*", "", s)
+        s = re.sub(r"\s*```$", "", s)
+    try:
+        d = json.loads(s)
+    except Exception:
+        m = re.search(r"\{.*\}", s, re.S)
+        try:
+            d = json.loads(m.group(0)) if m else {}
+        except Exception:
+            d = {}
+    if not isinstance(d, dict):
+        d = {}
+    if not d.get("en"):
+        d["en"] = s[:300]
+    notes = []
+    for n in d.get("notes") or []:
+        s2 = str(n).strip()
+        if not s2:
+            continue
+        if s2.lower().startswith("terms") or s2.startswith("术语："):
+            continue
+        notes.append(s2)
+    d["notes"] = notes[:3]
+    d["verbs"] = [str(v).strip() for v in (d.get("verbs") or []) if str(v).strip()][:12]
+    terms = []
+    for t in d.get("terms") or []:
+        if isinstance(t, dict):
+            cn = str(t.get("cn", "")).strip()
+            en = str(t.get("en", "")).strip()
+            if cn and en:
+                terms.append({"cn": cn, "en": en})
+        elif isinstance(t, str) and t.strip():
+            s2 = t.strip()
+            for sep in ("=", "＝", "："):
+                if sep in s2:
+                    cn, en = s2.split(sep, 1)
+                    if cn.strip() and en.strip():
+                        terms.append({"cn": cn.strip(), "en": en.strip()})
+                    break
+    d["terms"] = terms[:6]
+    return d
+
+
+class Ocr:
+    def __init__(self):
+        from rapidocr_onnxruntime import RapidOCR
+        self.engine = RapidOCR()
+
+    def read(self, img_bgr):
+        try:
+            result, _ = self.engine(img_bgr)
+        except Exception:
+            return ""
+        if not result:
+            return ""
+        items = []
+        for box, text, score in result:
+            if score is not None and float(score) < 0.45:
+                continue
+            text = (text or "").strip()
+            if not text:
+                continue
+            try:
+                ys = [p[1] for p in box]
+                xs = [p[0] for p in box]
+                items.append((min(ys), min(xs), text))
+            except Exception:
+                items.append((0, 0, text))
+        items.sort(key=lambda t: (round(t[0] / 18.0), t[1]))
+        text = " ".join(t for _, _, t in items)
+        text = re.sub(r"\s+", " ", text)
+        text = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", text)
+        text = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[，。！？、；：,.!?])", "", text)
+        text = re.sub(r"(?<=[，。！？、；：,.!?])\s+(?=[\u4e00-\u9fff])", "", text)
+        text = re.sub(r"[·….]{2,}\s*$", "……", text)
+        return text.strip()
+
+
+class Translator:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.glossary = load_glossary()
+
+    def translate(self, text):
+        base = self.cfg["ollama"].rstrip("/")
+        payload = {
+            "model": self.cfg["model"],
+            "messages": [
+                {"role": "system", "content": system_prompt(self.glossary)},
+                {"role": "user", "content": text},
+            ],
+            "stream": False,
+            "format": "json",
+            "keep_alive": "30m",
+            "options": {"temperature": 0.1, "num_predict": 260},
+        }
+        r = requests.post(base + "/api/chat", json=payload, timeout=120)
+        r.raise_for_status()
+        content = (r.json().get("message") or {}).get("content") or ""
+        return parse_json_reply(content)
+
+
+class Overlay:
+    """字幕译文悬浮窗，鼠标穿透，不抢焦点。"""
+
+    def __init__(self, root, app):
+        self.app = app
+        self.win = tk.Toplevel(root)
+        self.win.withdraw()
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        self.win.attributes("-alpha", float(app.cfg.get("opacity", 0.9)))
+        self.win.configure(bg=BG)
+
+        self.frame = tk.Frame(self.win, bg=BG, padx=14, pady=10)
+        self.frame.pack(fill="both", expand=True)
+
+        self.lbl_src = tk.Label(
+            self.frame, text="", bg=BG, fg=SRC_FG,
+            font=("Microsoft YaHei UI", 10), justify="left", anchor="w",
+        )
+        self.lbl_src.pack(fill="x")
+
+        self.lbl_en = tk.Label(
+            self.frame, text="", bg=BG, fg=EN_FG,
+            font=("Microsoft YaHei UI", int(app.cfg.get("font_size", 15)), "bold"),
+            justify="left", anchor="w",
+        )
+        self.lbl_en.pack(fill="x", pady=(2, 4))
+
+        self.lbl_note = tk.Label(
+            self.frame, text="", bg=BG, fg=NOTE_FG,
+            font=("Microsoft YaHei UI", int(app.cfg.get("note_size", 10))),
+            justify="left", anchor="w",
+        )
+        self.lbl_note.pack(fill="x")
+
+        self._click_through()
+        self.drag_enabled = False
+        for w in (self.win, self.frame, self.lbl_src, self.lbl_en, self.lbl_note):
+            w.bind("<ButtonPress-1>", self._drag_start)
+            w.bind("<B1-Motion>", self._drag_move)
+            w.bind("<ButtonRelease-1>", self._drag_end)
+
+    def _hwnd(self):
+        self.win.update_idletasks()
+        return ctypes.windll.user32.GetParent(self.win.winfo_id()) or self.win.winfo_id()
+
+    def _click_through(self, enabled=True):
+        try:
+            hwnd = self._hwnd()
+            GWL_EXSTYLE = -20
+            style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            if enabled:
+                # 穿透 | 工具窗口 | 不激活
+                style |= 0x00000020 | 0x00000080 | 0x08000000
+            else:
+                # 去掉穿透和不激活，才能接住鼠标拖动
+                style &= ~0x00000020
+                style &= ~0x08000000
+            ctypes.windll.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
+        except Exception:
+            pass
+
+    def _move(self, ow, oh, px, py):
+        """摆位置；tkinter 的 +- 坐标写法能落到副屏/负坐标。"""
+        try:
+            self.win.geometry(f"{int(ow)}x{int(oh)}+{int(px)}+{int(py)}")
+            self.win.update_idletasks()
+        except Exception:
+            pass
+
+    # ---------- 自由拖动 ----------
+    def _drag_start(self, e):
+        if not getattr(self, "drag_enabled", False):
+            return
+        self._dx = e.x_root - self.win.winfo_x()
+        self._dy = e.y_root - self.win.winfo_y()
+
+    def _drag_move(self, e):
+        if not getattr(self, "drag_enabled", False):
+            return
+        self.win.geometry(f"+{e.x_root - self._dx}+{e.y_root - self._dy}")
+
+    def _drag_end(self, e):
+        if not getattr(self, "drag_enabled", False):
+            return
+        x, y = self.win.winfo_x(), self.win.winfo_y()
+        self.app.cfg["anchor"] = "free"
+        self.app.cfg["free_x"] = int(x)
+        self.app.cfg["free_y"] = int(y)
+        save_cfg(self.app.cfg)
+        self.app.bar.set_status(f"位置已固定：{x}, {y}")
+
+    def set_drag(self, enabled):
+        self.drag_enabled = bool(enabled)
+        self._click_through(not self.drag_enabled)
+        try:
+            self.frame.configure(
+                highlightthickness=2 if self.drag_enabled else 0,
+                highlightbackground="#4aa8ff",
+            )
+            self.win.configure(cursor="fleur" if self.drag_enabled else "")
+        except Exception:
+            pass
+
+    def place(self):
+        if not self.app.region:
+            return
+        # 正在拖动时不要自动归位，否则新字幕一来就把窗口拽回去
+        if getattr(self, "drag_enabled", False):
+            return
+        x, y, w, h = self.app.region
+        self.win.update_idletasks()
+        anchor = self.app.cfg.get("anchor", "above")
+        if anchor == "cover":
+            ow = int(max(420, min(w, 1600)))
+        else:
+            ow = int(min(max(w, 560), 1200))
+        for lbl in (self.lbl_src, self.lbl_en, self.lbl_note):
+            lbl.configure(wraplength=ow - 32)
+        self.win.geometry(f"{ow}x1+0+0")
+        self.win.update_idletasks()
+        oh = self.win.winfo_reqheight()
+        vx, vy, vw, vh = virtual_screen()
+        px = int(x + (w - ow) / 2)
+        if anchor == "below":
+            py = y + h + 10
+        elif anchor == "right":
+            px = x + w + 12
+            py = y
+        elif anchor == "cover":
+            px = x
+            py = y
+        elif anchor == "free" and self.app.cfg.get("free_x") is not None:
+            px = int(self.app.cfg["free_x"])
+            py = int(self.app.cfg["free_y"])
+        else:
+            py = y - oh - 10
+        if anchor != "free":
+            if py < vy:
+                py = y + h + 10
+            if py + oh > vy + vh:
+                py = max(vy, y - oh - 10)
+        px = max(vx, min(px, vx + vw - ow))
+        py = max(vy, min(py, vy + vh - oh))
+        alpha = 0.97 if anchor == "cover" else float(self.app.cfg.get("opacity", 0.9))
+        try:
+            self.win.attributes("-alpha", alpha)
+        except Exception:
+            pass
+        self._move(ow, oh, px, py)
+
+    def show(self, src, data):
+        en = (data.get("en") or "").strip()
+        analysis = data.get("analysis") or {}
+        notes = [str(n).strip() for n in (data.get("notes") or []) if str(n).strip()]
+        terms = []
+        for t in (data.get("terms") or []):
+            if isinstance(t, dict) and t.get("cn"):
+                terms.append(f"{t.get('cn')} = {t.get('en', '')}")
+            elif isinstance(t, str) and t.strip():
+                terms.append(t.strip())
+        lines = []
+        if analysis.get("tense"):
+            voice = "；语态：" + analysis["voice"] if analysis.get("voice") == "被动" else ""
+            lines.append("时态：" + analysis["tense"] + voice)
+        if analysis.get("verbs"):
+            lines.append("动词：" + "；".join(analysis["verbs"]))
+        lines += ["· " + n for n in notes]
+        if terms:
+            lines.append("· 术语：" + "；".join(terms))
+        self.lbl_src.configure(text=src)
+        self.lbl_en.configure(text=en, fg=EN_FG)
+        self.lbl_note.configure(text="\n".join(lines) if lines else "")
+        self.win.deiconify()
+        self.place()
+
+    def show_status(self, text):
+        self.lbl_src.configure(text="")
+        self.lbl_en.configure(text=text, fg=EN_FG)
+        self.lbl_note.configure(text="")
+        self.win.deiconify()
+        self.place()
+
+    def show_error(self, text):
+        self.lbl_src.configure(text="")
+        self.lbl_en.configure(text="翻译失败：" + text[:120], fg=ERR_FG)
+        self.lbl_note.configure(text="")
+        self.win.deiconify()
+        self.place()
+
+    def hide(self):
+        self.win.withdraw()
+
+
+class Bar:
+    """小小的控制条。"""
+
+    def __init__(self, root, app):
+        self.app = app
+        self.win = tk.Toplevel(root)
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        self.win.configure(bg="#141a22")
+        self.win.geometry("+40+40")
+
+        f = tk.Frame(self.win, bg="#141a22", padx=8, pady=6)
+        f.pack()
+        self.status = tk.Label(
+            f, text="启动中…", bg="#141a22", fg="#c9d1d9",
+            font=("Microsoft YaHei UI", 9),
+        )
+        self.status.pack(side="left", padx=(0, 8))
+
+        def mk(text, cmd):
+            b = tk.Button(
+                f, text=text, command=cmd, relief="flat", bd=0,
+                bg="#1f2937", fg="#dbe4ee", padx=9, pady=2,
+                activebackground="#2b3a4d", activeforeground="#ffffff",
+                font=("Microsoft YaHei UI", 9),
+            )
+            b.pack(side="left", padx=2)
+            return b
+
+        mk("框选", app.select_region)
+        mk("暂停", app.toggle_pause)
+        mk("重译", app.retranslate)
+        mk("位置", app.cycle_anchor)
+        self.drag_btn = mk("移动", app.toggle_drag)
+        mk("副屏", app.move_to_next_monitor)
+        mk("复习", app.open_review)
+        mk("词本", app.open_log)
+        mk("×", app.quit)
+
+        for w in (self.win, f, self.status):
+            w.bind("<Button-1>", self._press)
+            w.bind("<B1-Motion>", self._drag)
+        self._ox = self._oy = 0
+
+    def _press(self, e):
+        self._ox, self._oy = e.x_root, e.y_root
+
+    def _drag(self, e):
+        dx, dy = e.x_root - self._ox, e.y_root - self._oy
+        self._ox, self._oy = e.x_root, e.y_root
+        x, y = self.win.winfo_x() + dx, self.win.winfo_y() + dy
+        self.win.geometry(f"+{x}+{y}")
+
+    def set_status(self, text):
+        self.status.configure(text=text)
+
+
+class Selector:
+    """全屏半透明，拖拽框选字幕区域。"""
+
+    def __init__(self, root, app, on_done):
+        self.app = app
+        self.on_done = on_done
+        self.top = tk.Toplevel(root)
+        self.top.attributes("-fullscreen", True)
+        self.top.attributes("-topmost", True)
+        self.top.attributes("-alpha", 0.30)
+        self.top.configure(bg="black", cursor="crosshair")
+
+        self.canvas = tk.Canvas(
+            self.top, bg="black", highlightthickness=0, cursor="crosshair"
+        )
+        self.canvas.pack(fill="both", expand=True)
+        self.canvas.create_text(
+            30, 24, anchor="nw", fill="#7fd0ff",
+            font=("Microsoft YaHei UI", 14, "bold"),
+            text="拖拽框选游戏字幕区域（只框字幕文字那一条，越准越好）　Esc 取消",
+        )
+        self.top.bind("<Escape>", lambda e: self.cancel())
+        self.canvas.bind("<ButtonPress-1>", self._press)
+        self.canvas.bind("<B1-Motion>", self._drag)
+        self.canvas.bind("<ButtonRelease-1>", self._release)
+        self.rect = None
+        self.sx = self.sy = 0
+
+    def _press(self, e):
+        self.sx, self.sy = e.x, e.y
+        if self.rect:
+            self.canvas.delete(self.rect)
+        self.rect = self.canvas.create_rectangle(
+            self.sx, self.sy, self.sx, self.sy, outline="#4aa8ff", width=3
+        )
+
+    def _drag(self, e):
+        if self.rect:
+            self.canvas.delete(self.rect)
+        self.rect = self.canvas.create_rectangle(
+            self.sx, self.sy, e.x, e.y, outline="#4aa8ff", width=3
+        )
+
+    def _release(self, e):
+        x1, y1 = min(self.sx, e.x), min(self.sy, e.y)
+        x2, y2 = max(self.sx, e.x), max(self.sy, e.y)
+        self.top.destroy()
+        if x2 - x1 < 80 or y2 - y1 < 18:
+            self.on_done(False)
+            return
+        self.on_done(True, (x1, y1, x2 - x1, y2 - y1))
+
+    def cancel(self):
+        self.top.destroy()
+        self.on_done(False)
+
+
+MASTERY_PATH = os.path.join(BASE_DIR, "review_record.json")
+
+
+def load_review_entries():
+    """把 生词本/*.md 读成复习条目列表。"""
+    entries = []
+    if not os.path.isdir(LOG_DIR):
+        return entries
+    for name in sorted(os.listdir(LOG_DIR), reverse=True):
+        if not name.endswith(".md"):
+            continue
+        path = os.path.join(LOG_DIR, name)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                text = f.read()
+        except Exception:
+            continue
+        date = name[:-3]
+        for block in reversed(re.split(r"^## ", text, flags=re.M)[1:]):
+            lines = block.splitlines()
+            if not lines:
+                continue
+            tm = lines[0].strip()
+
+            def grab(label, b=block):
+                m = re.search(r"\*\*" + label + r"\*\*：(.+)", b)
+                return m.group(1).strip() if m else ""
+
+            src = grab("原文")
+            en = grab("英文")
+            if not src or not en:
+                continue
+            if any(b in src for b in BAD_SUB):
+                continue
+            notes = [m.group(1).strip() for m in re.finditer(r"^- (.+)$", block, re.M)]
+            notes = [n for n in notes if not n.startswith("术语：")]
+            key = hashlib.sha1((src + "|" + en).encode("utf-8")).hexdigest()[:16]
+            entries.append({
+                "date": date, "time": tm, "src": src, "en": en,
+                "tense": grab("时态"), "verbs": grab("动词"),
+                "notes": notes, "key": key,
+            })
+    return entries
+
+
+def load_mastery():
+    try:
+        with open(MASTERY_PATH, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_mastery(d):
+    try:
+        with open(MASTERY_PATH, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+class ReviewWindow:
+    """生词本复习：先看中文回忆英文，再显示时态/动词/对照。"""
+
+    BG2 = "#0f141a"
+    CARD = "#151d26"
+    FG = "#e6edf5"
+    MUTED = "#8fa3b8"
+    ACCENT = "#4aa8ff"
+
+    def __init__(self, root, app):
+        self.app = app
+        self.mastery = load_mastery()
+        self.all = []
+        self.entries = []
+        self.idx = 0
+        self.revealed = False
+
+        self.win = tk.Toplevel(root)
+        self.win.title("复习 · 游戏台词")
+        self.win.configure(bg=self.BG2)
+        self.win.geometry("960x640")
+        self.win.minsize(760, 480)
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+
+        top = tk.Frame(self.win, bg=self.BG2)
+        top.pack(fill="x", padx=18, pady=(14, 6))
+        tk.Label(top, text="复习模式", bg=self.BG2, fg=self.FG,
+                 font=("Microsoft YaHei UI", 15, "bold")).pack(side="left")
+        tk.Label(top, text="日期", bg=self.BG2, fg=self.MUTED,
+                 font=("Microsoft YaHei UI", 10)).pack(side="left", padx=(18, 4))
+        self.date_var = tk.StringVar(value="全部")
+        self.combo = ttk.Combobox(top, textvariable=self.date_var, width=12,
+                                  state="readonly", font=("Microsoft YaHei UI", 10))
+        self.combo.pack(side="left")
+        self.combo.bind("<<ComboboxSelected>>", lambda e: self.apply_filter())
+        self.only_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            top, text="只看没掌握", variable=self.only_var, command=self.apply_filter,
+            bg=self.BG2, fg=self.MUTED, selectcolor="#1f2937",
+            activebackground=self.BG2, activeforeground=self.FG,
+            font=("Microsoft YaHei UI", 10),
+        ).pack(side="left", padx=(12, 0))
+        self.progress = tk.Label(top, text="", bg=self.BG2, fg=self.MUTED,
+                                 font=("Microsoft YaHei UI", 10))
+        self.progress.pack(side="right")
+
+        card = tk.Frame(self.win, bg=self.CARD, padx=24, pady=18)
+        card.pack(fill="both", expand=True, padx=18, pady=6)
+        self.src_lbl = tk.Label(
+            card, text="", bg=self.CARD, fg=self.FG,
+            font=("Microsoft YaHei UI", 15, "bold"),
+            justify="left", anchor="w", wraplength=860,
+        )
+        self.src_lbl.pack(fill="x")
+        self.hint = tk.Label(
+            card, text="", bg=self.CARD, fg=self.MUTED,
+            font=("Microsoft YaHei UI", 10), justify="left", anchor="w",
+            wraplength=860,
+        )
+        self.hint.pack(fill="x", pady=(8, 10))
+        self.en_lbl = tk.Label(
+            card, text="", bg=self.CARD, fg="#ffffff",
+            font=("Microsoft YaHei UI", 18, "bold"),
+            justify="left", anchor="w", wraplength=860,
+        )
+        self.en_lbl.pack(fill="x", pady=(0, 8))
+        self.meta_lbl = tk.Label(
+            card, text="", bg=self.CARD, fg="#9fb3c8",
+            font=("Microsoft YaHei UI", 12), justify="left", anchor="w",
+            wraplength=860,
+        )
+        self.meta_lbl.pack(fill="x")
+        self.notes_lbl = tk.Label(
+            card, text="", bg=self.CARD, fg="#c9d1d9",
+            font=("Microsoft YaHei UI", 12), justify="left", anchor="w",
+            wraplength=860,
+        )
+        self.notes_lbl.pack(fill="x", pady=(6, 0))
+
+        bottom = tk.Frame(self.win, bg=self.BG2)
+        bottom.pack(fill="x", padx=18, pady=(6, 16))
+
+        def mk(text, cmd, accent=False):
+            b = tk.Button(
+                bottom, text=text, command=cmd, relief="flat", bd=0,
+                bg=self.ACCENT if accent else "#1f2937", fg="#ffffff",
+                padx=14, pady=4, font=("Microsoft YaHei UI", 10),
+                activebackground="#2b3a4d", activeforeground="#ffffff",
+            )
+            b.pack(side="left", padx=4)
+            return b
+
+        mk("上一句", lambda: self.next(-1))
+        self.reveal_btn = mk("显示答案", self.toggle_reveal, accent=True)
+        mk("下一句", lambda: self.next(1))
+        mk("随机", self.pick_random)
+        self.mark_btn = mk("记住了", self.toggle_mastered)
+        mk("刷新", self.refresh)
+
+        self.win.bind("<space>", lambda e: self.on_space())
+        self.win.bind("<Right>", lambda e: self.next(1))
+        self.win.bind("<Left>", lambda e: self.next(-1))
+        self.win.bind("<Key-m>", lambda e: self.toggle_mastered())
+        self.win.bind("<Escape>", lambda e: self.close())
+
+        self.refresh()
+        self.win.focus_force()
+
+    def refresh(self):
+        self.all = load_review_entries()
+        dates = sorted({e["date"] for e in self.all}, reverse=True)
+        values = ["全部"] + dates
+        self.combo["values"] = values
+        if self.date_var.get() not in values:
+            self.date_var.set("全部")
+        self.apply_filter()
+
+    def apply_filter(self):
+        sel = self.date_var.get()
+        data = [e for e in self.all if sel == "全部" or e["date"] == sel]
+        if self.only_var.get():
+            data = [e for e in data if not self.mastery.get(e["key"], {}).get("mastered")]
+        self.entries = data
+        self.idx = 0
+        self.revealed = False
+        self.render()
+
+    def render(self):
+        n = len(self.entries)
+        if n == 0:
+            self.src_lbl.config(text="还没有可复习的记录")
+            self.hint.config(text="玩几句，让字幕翻出来；或取消“只看没掌握”。")
+            self.en_lbl.config(text="")
+            self.meta_lbl.config(text="")
+            self.notes_lbl.config(text="")
+            self.progress.config(text="0 句")
+            self.mark_btn.config(text="记住了", state="disabled")
+            return
+        e = self.entries[self.idx]
+        mastered = bool(self.mastery.get(e["key"], {}).get("mastered"))
+        self.src_lbl.config(text=e["src"])
+        self.progress.config(text=f"第 {self.idx + 1} / {n} 句" + ("　✓ 已掌握" if mastered else ""))
+        self.mark_btn.config(text="取消掌握" if mastered else "记住了", state="normal")
+        if not self.revealed:
+            self.hint.config(text="先自己在脑子里译一遍，按空格或点“显示答案”。")
+            self.en_lbl.config(text="")
+            self.meta_lbl.config(text="")
+            self.notes_lbl.config(text="")
+            self.reveal_btn.config(text="显示答案")
+            return
+        self.hint.config(text="")
+        self.en_lbl.config(text=e["en"])
+        meta = []
+        if e["tense"]:
+            meta.append("时态：" + e["tense"])
+        if e["verbs"]:
+            meta.append("动词：" + e["verbs"])
+        self.meta_lbl.config(text="\n".join(meta))
+        self.notes_lbl.config(text="\n".join("· " + x for x in e["notes"]))
+        self.reveal_btn.config(text="隐藏答案")
+
+    def toggle_reveal(self):
+        if not self.entries:
+            return
+        self.revealed = not self.revealed
+        self.render()
+
+    def on_space(self):
+        if not self.entries:
+            return
+        if not self.revealed:
+            self.revealed = True
+            self.render()
+        else:
+            self.next(1)
+
+    def next(self, delta):
+        if not self.entries:
+            return
+        self.idx = (self.idx + delta) % len(self.entries)
+        self.revealed = False
+        self.render()
+
+    def pick_random(self):
+        if not self.entries:
+            return
+        if len(self.entries) > 1:
+            while True:
+                j = random.randrange(len(self.entries))
+                if j != self.idx:
+                    break
+            self.idx = j
+        self.revealed = False
+        self.render()
+
+    def toggle_mastered(self):
+        if not self.entries:
+            return
+        e = self.entries[self.idx]
+        cur = bool(self.mastery.get(e["key"], {}).get("mastered"))
+        if cur:
+            self.mastery.pop(e["key"], None)
+        else:
+            self.mastery[e["key"]] = {
+                "mastered": True,
+                "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+        save_mastery(self.mastery)
+        if self.only_var.get() and not cur:
+            self.entries.pop(self.idx)
+            if self.idx >= len(self.entries):
+                self.idx = 0
+            self.revealed = False
+            self.render()
+        else:
+            self.render()
+
+    def close(self):
+        try:
+            self.app.review = None
+            self.win.destroy()
+        except Exception:
+            pass
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.cfg = load_cfg()
+        self.ocr = Ocr()
+        self.translator = Translator(self.cfg)
+        self.running = True
+        self.paused = False
+        self.region = tuple(self.cfg["region"]) if self.cfg.get("region") else None
+        self.last_norm = ""
+        self.job_q = queue.Queue(maxsize=1)
+        self.ui_q = queue.Queue()
+        self.review = None
+
+        self.overlay = Overlay(root, self)
+        self.bar = Bar(root, self)
+        self.overlay.hide()
+
+        threading.Thread(target=self.capture_loop, daemon=True).start()
+        threading.Thread(target=self.worker_loop, daemon=True).start()
+        threading.Thread(target=self.check_model, daemon=True).start()
+
+        if not self.region:
+            self.root.after(300, self.select_region)
+        else:
+            self.overlay.show_status("已就绪 · 等字幕出现")
+        self.root.after(120, self.drain_ui)
+
+    # ---------- 模型检查 ----------
+    def check_model(self):
+        base = self.cfg["ollama"].rstrip("/")
+        try:
+            r = requests.get(base + "/api/tags", timeout=3)
+            names = [m.get("name", "") for m in (r.json().get("models") or [])]
+        except Exception:
+            self.ui_q.put(("status", "Ollama 未启动"))
+            return
+        if self.cfg["model"] not in names:
+            self.ui_q.put(("status", "模型未下载"))
+        else:
+            self.ui_q.put(("status", "监听中"))
+
+    # ---------- 区域选择 ----------
+    def select_region(self):
+        self.paused = True
+        Selector(self.root, self, self._on_region_done)
+
+    def _on_region_done(self, ok, region=None):
+        if ok and region:
+            self.region = region
+            self.cfg["region"] = list(region)
+            save_cfg(self.cfg)
+            self.bar.set_status(f"区域 {region[2]}x{region[3]}")
+            self.overlay.show_status("已就绪 · 等字幕出现")
+        else:
+            self.bar.set_status("监听中" if self.region else "未选区")
+        self.paused = False
+
+    # ---------- 抓屏识别 ----------
+    def capture_loop(self):
+        interval = float(self.cfg.get("interval", 0.3))
+        with mss.mss() as sct:
+            prev_small = None
+            dirty = False
+            stable = 0
+            last_change = 0.0
+            while self.running:
+                if self.paused or not self.region:
+                    time.sleep(0.3)
+                    prev_small = None
+                    continue
+                try:
+                    x, y, w, h = self.region
+                    mon = {"left": int(x), "top": int(y), "width": int(w), "height": int(h)}
+                    frame = np.asarray(sct.grab(mon))[:, :, :3]
+                except Exception:
+                    time.sleep(0.5)
+                    continue
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                small = cv2.resize(gray, (64, 20), interpolation=cv2.INTER_AREA)
+                if prev_small is None:
+                    prev_small = small
+                    text0 = self.ocr.read(frame)
+                    if self.is_dialogue(text0):
+                        self.submit(text0)
+                    time.sleep(interval)
+                    continue
+                diff = float(
+                    np.mean(np.abs(small.astype(np.int16) - prev_small.astype(np.int16)))
+                )
+                prev_small = small
+                now = time.time()
+                if diff > 2.0:
+                    dirty = True
+                    stable = 0
+                    last_change = now
+                elif dirty:
+                    stable += 1
+                if dirty and (stable >= 3 or now - last_change > 3.0):
+                    time.sleep(0.25)
+                    try:
+                        x, y, w, h = self.region
+                        frame = np.asarray(
+                            sct.grab({"left": int(x), "top": int(y),
+                                      "width": int(w), "height": int(h)})
+                        )[:, :, :3]
+                    except Exception:
+                        pass
+                    text = self.ocr.read(frame)
+                    # 字幕有淡入/打字机效果，隔 0.3 秒再读一次，取更完整的那次
+                    time.sleep(0.3)
+                    try:
+                        frame2 = np.asarray(
+                            sct.grab({"left": int(x), "top": int(y),
+                                      "width": int(w), "height": int(h)})
+                        )[:, :, :3]
+                        text2 = self.ocr.read(frame2)
+                        if len(text2) > len(text):
+                            text = text2
+                    except Exception:
+                        pass
+                    dirty = False
+                    stable = 0
+                    if self.is_dialogue(text):
+                        self.submit(text)
+                time.sleep(interval)
+
+    @staticmethod
+    def is_dialogue(text):
+        if not text:
+            return False
+        n = len(CJK_RE.findall(text))
+        if n < 2 or len(text) > 120:
+            return False
+        if any(b in text for b in BAD_SUB):
+            return False
+        return not BLACKLIST.match(text.strip())
+
+    def submit(self, text):
+        norm = re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]", "", text)
+        if not norm:
+            return
+        if self.last_norm and difflib.SequenceMatcher(None, norm, self.last_norm).ratio() > 0.90:
+            return
+        self.last_norm = norm
+        try:
+            self.job_q.put_nowait(text)
+        except queue.Full:
+            try:
+                self.job_q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self.job_q.put_nowait(text)
+            except queue.Full:
+                pass
+
+    def worker_loop(self):
+        while self.running:
+            try:
+                text = self.job_q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            self.ui_q.put(("status", "翻译中…"))
+            try:
+                data = self.translator.translate(text)
+                data["analysis"] = analyze_english(data.get("en", ""), data.get("verbs"))
+                self.ui_q.put(("result", (text, data)))
+            except Exception as e:
+                self.ui_q.put(("error", str(e)))
+
+    # ---------- UI 更新 ----------
+    def drain_ui(self):
+        while True:
+            try:
+                kind, payload = self.ui_q.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "result":
+                src, data = payload
+                self.overlay.show(src, data)
+                self.log(src, data)
+                self.bar.set_status("监听中")
+            elif kind == "error":
+                self.overlay.show_error(str(payload))
+                self.bar.set_status("模型错误")
+            elif kind == "status":
+                self.bar.set_status(str(payload))
+        self.root.after(120, self.drain_ui)
+
+    # ---------- 生词本 ----------
+    def log(self, src, data):
+        try:
+            os.makedirs(LOG_DIR, exist_ok=True)
+            day = datetime.now().strftime("%Y-%m-%d")
+            path = os.path.join(LOG_DIR, f"{day}.md")
+            first = not os.path.exists(path)
+            with open(path, "a", encoding="utf-8") as f:
+                if first:
+                    f.write(f"# 游戏字幕生词本 {day}\n\n")
+                f.write(f"## {datetime.now().strftime('%H:%M:%S')}\n")
+                f.write(f"**原文**：{src}\n\n")
+                f.write(f"**英文**：{data.get('en', '')}\n\n")
+                analysis = data.get("analysis") or {}
+                if analysis.get("tense"):
+                    f.write(f"**时态**：{analysis['tense']}\n\n")
+                if analysis.get("verbs"):
+                    f.write(f"**动词**：{'；'.join(analysis['verbs'])}\n\n")
+                f.write("**解析**：\n")
+                for n in (data.get("notes") or []):
+                    f.write(f"- {n}\n")
+                for t in (data.get("terms") or []):
+                    if isinstance(t, dict) and t.get("cn"):
+                        f.write(f"- 术语：{t.get('cn')} = {t.get('en', '')}\n")
+                    elif isinstance(t, str) and t.strip():
+                        f.write(f"- 术语：{t}\n")
+                f.write("\n")
+        except Exception:
+            pass
+
+    def open_log(self):
+        try:
+            os.makedirs(LOG_DIR, exist_ok=True)
+            os.startfile(LOG_DIR)
+        except Exception:
+            pass
+
+    # ---------- 控件 ----------
+    def toggle_pause(self):
+        self.paused = not self.paused
+        self.bar.set_status("已暂停" if self.paused else "监听中")
+
+    def retranslate(self):
+        if not self.region:
+            self.bar.set_status("请先框选字幕区域")
+            return
+        self.bar.set_status("重新识别…")
+
+        def run():
+            try:
+                x, y, w, h = self.region
+                with mss.mss() as sct:
+                    frame = np.asarray(
+                        sct.grab({"left": int(x), "top": int(y),
+                                  "width": int(w), "height": int(h)})
+                    )[:, :, :3]
+                text = self.ocr.read(frame)
+                if text and self.is_dialogue(text):
+                    self.last_norm = ""
+                    self.submit(text)
+                else:
+                    self.ui_q.put(("status", "没识别到字幕"))
+            except Exception as e:
+                self.ui_q.put(("error", str(e)))
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def cycle_anchor(self):
+        order = ["above", "below", "right", "cover"]
+        labels = {
+            "above": "字幕上方", "below": "字幕下方",
+            "right": "字幕右侧", "cover": "覆盖原字幕",
+        }
+        cur = self.cfg.get("anchor", "above")
+        self.cfg["anchor"] = order[(order.index(cur) + 1) % len(order)] if cur in order else "above"
+        save_cfg(self.cfg)
+        if getattr(self.overlay, "drag_enabled", False):
+            self.overlay.set_drag(False)
+            try:
+                self.bar.drag_btn.configure(text="移动")
+            except Exception:
+                pass
+        self.bar.set_status("位置：" + labels[self.cfg["anchor"]])
+        self.overlay.place()
+
+    def toggle_drag(self):
+        cur = not getattr(self.overlay, "drag_enabled", False)
+        self.overlay.set_drag(cur)
+        self.overlay.win.deiconify()
+        if cur:
+            if not self.overlay.lbl_en.cget("text"):
+                self.overlay.show_status("拖动我到想要的位置")
+            self.bar.set_status("拖动译文框，放好后点“锁定”")
+            try:
+                self.bar.drag_btn.configure(text="锁定")
+            except Exception:
+                pass
+        else:
+            self.bar.set_status("位置已锁定")
+            try:
+                self.bar.drag_btn.configure(text="移动")
+            except Exception:
+                pass
+            self.overlay.place()
+
+    def move_to_next_monitor(self):
+        try:
+            with mss.mss() as sct:
+                mons = list(sct.monitors[1:])
+        except Exception:
+            mons = []
+        if len(mons) < 2:
+            self.bar.set_status("只检测到一块屏")
+            return
+        ow = max(560, self.overlay.win.winfo_width())
+        oh = max(120, self.overlay.win.winfo_height())
+        cur = self.overlay.win.winfo_x() + ow // 2
+        idx = 0
+        for i, m in enumerate(mons):
+            if m["left"] <= cur < m["left"] + m["width"]:
+                idx = i
+                break
+        target = mons[(idx + 1) % len(mons)]
+        px = target["left"] + (target["width"] - ow) // 2
+        py = target["top"] + 80
+        self.cfg["anchor"] = "free"
+        self.cfg["free_x"] = int(px)
+        self.cfg["free_y"] = int(py)
+        save_cfg(self.cfg)
+        self.overlay.set_drag(False)
+        self.overlay.win.deiconify()
+        try:
+            self.bar.drag_btn.configure(text="移动")
+        except Exception:
+            pass
+        self.overlay.place()
+        self.bar.set_status(f"已移到另一块屏（{target['width']}x{target['height']}）")
+
+    def open_review(self):
+        try:
+            if self.review is not None and self.review.win.winfo_exists():
+                self.review.win.deiconify()
+                self.review.win.lift()
+                self.review.refresh()
+                return
+        except Exception:
+            pass
+        self.review = ReviewWindow(self.root, self)
+
+    def quit(self):
+        self.running = False
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+        os._exit(0)
+
+
+def main():
+    set_dpi_aware()
+    root = tk.Tk()
+    root.withdraw()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
