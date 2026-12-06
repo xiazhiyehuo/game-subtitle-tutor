@@ -418,6 +418,19 @@ def set_dpi_aware():
             pass
 
 
+def set_low_priority():
+    """OCR 是突发 CPU 活，降一档让游戏/音频线程先跑。"""
+    try:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        kernel32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        kernel32.SetPriorityClass.restype = ctypes.c_bool
+        handle = kernel32.GetCurrentProcess()
+        kernel32.SetPriorityClass(handle, 0x00004000)
+    except Exception:
+        pass
+
+
 def virtual_screen():
     """整个虚拟桌面（含副屏）的物理像素范围：x, y, w, h。"""
     u = ctypes.windll.user32
@@ -1992,14 +2005,14 @@ class App:
             pass
         self.res = ResourceWindow(self.root, self)
 
-    def submit(self, text):
+    def submit(self, text, force=False):
         norm = norm_key(text)
         if not norm:
             return
         if self.last_norm and difflib.SequenceMatcher(None, norm, self.last_norm).ratio() > 0.90:
             return
         self.last_norm = norm
-        cached = self.cache_get(norm)
+        cached = None if force else self.cache_get(norm)
         if cached:
             self.ui_q.put(("result", (text, cached)))
             return
@@ -2121,7 +2134,7 @@ class App:
                 text = self.ocr.read(frame)
                 if text and self.is_dialogue(text):
                     self.last_norm = ""
-                    self.submit(text)
+                    self.submit(text, force=True)
                 else:
                     self.ui_q.put(("status", "没识别到字幕"))
             except Exception as e:
@@ -2222,6 +2235,7 @@ class App:
 
 def main():
     set_dpi_aware()
+    set_low_priority()
     root = tk.Tk()
     root.withdraw()
     App(root)
