@@ -111,6 +111,9 @@ UI_NOISE = ("此电脑", "迅雷下载", "选择单个文件", "共享云内容"
             "应用商店", "Windows 更新", "登录选项", "隐私和安全性",
             "网络和 Internet", "时间和语言", "存储设置", "电源和睡眠",
             "显示设置", "声音设置", "通知和操作", "投影到此电脑", "远程桌面")
+# 复习窗/控制条自己也会被截进去，整块丢掉，别让按钮文字混进台词
+OCR_SKIP = {"上一句", "下一句", "显示答案", "隐藏答案", "随机", "记住了",
+            "取消掌握", "刷新", "复习", "词本", "资源", "预处理"}
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
 DEFAULT_GLOSSARY = {
@@ -543,7 +546,15 @@ def parse_json_reply(s):
 class Ocr:
     def __init__(self):
         from rapidocr_onnxruntime import RapidOCR
-        self.engine = RapidOCR()
+        # 默认配置会把短边放大到 736，1814x259 会被拉成超大图，单次要 1.5 秒。
+        # 限制长边 + 固定 4 线程后约 150ms，字幕一闪而过也能抓到。
+        self.engine = RapidOCR(
+            det_limit_side_len=1280,
+            det_limit_type="max",
+            intra_op_num_threads=4,
+            inter_op_num_threads=4,
+            text_score=0.32,
+        )
 
     def read(self, img_bgr):
         try:
@@ -554,10 +565,13 @@ class Ocr:
             return ""
         items = []
         for box, text, score in result:
-            if score is not None and float(score) < 0.45:
+            if score is not None and float(score) < 0.30:
                 continue
             text = (text or "").strip()
-            if not text:
+            if not text or text in OCR_SKIP:
+                continue
+            # 纯符号/单个字母通常是边框、图标，不是台词
+            if not CJK_RE.search(text) and len(text) <= 2:
                 continue
             try:
                 ys = [p[1] for p in box]
@@ -1846,14 +1860,15 @@ class App:
                 )
                 prev_small = small
                 now = time.time()
-                if diff > 2.0:
+                if diff > 1.5:
                     dirty = True
                     stable = 0
                     last_change = now
                 elif dirty:
                     stable += 1
-                if dirty and (stable >= 3 or now - last_change > 3.0):
-                    time.sleep(0.25)
+                # 字幕停留很短，等 3 帧(0.9s)常常已经切走；1 帧稳定就抓。
+                if dirty and (stable >= 1 or now - last_change > 1.2):
+                    time.sleep(0.10)
                     try:
                         x, y, w, h = self.region
                         frame = np.asarray(
@@ -1863,8 +1878,8 @@ class App:
                     except Exception:
                         pass
                     text = self.ocr.read(frame)
-                    # 字幕有淡入/打字机效果，隔 0.3 秒再读一次，取更完整的那次
-                    time.sleep(0.3)
+                    # 字幕有淡入/打字机效果，隔 0.2 秒再读一次，取更完整的那次
+                    time.sleep(0.20)
                     try:
                         frame2 = np.asarray(
                             sct.grab({"left": int(x), "top": int(y),
@@ -1889,9 +1904,10 @@ class App:
         if not text:
             return False
         n = len(CJK_RE.findall(text))
-        if n < 2 or len(text) > 120:
+        # 允许“嗯。”“走。”这种一字台词，别整句丢掉
+        if n < 1 or len(text) > 180:
             return False
-        if any(b in text for b in BAD_SUB):
+        if any(b in text for b in BAD_SUB) and len(text) < 40:
             return False
         if any(b in text for b in UI_NOISE):
             return False
