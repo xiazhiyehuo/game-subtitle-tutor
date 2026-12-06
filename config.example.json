@@ -8,6 +8,8 @@
   "anchor": "above",
   "free_x": null,
   "free_y": null,
+  "bar_x": 40,
+  "bar_y": 40,
   "show_notes": true,
   "interval": 0.3
 }

@@ -44,6 +44,8 @@ DEFAULT_CFG = {
     "anchor": "above",
     "free_x": None,
     "free_y": None,
+    "bar_x": 40,
+    "bar_y": 40,
     "show_notes": True,
     "interval": 0.30,
 }
@@ -595,6 +597,11 @@ class Overlay:
                 style &= ~0x00000020
                 style &= ~0x08000000
             ctypes.windll.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
+            if not enabled:
+                # 提到最前，避免被同样置顶的游戏窗口压住
+                ctypes.windll.user32.SetWindowPos(
+                    hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010
+                )
         except Exception:
             pass
 
@@ -610,8 +617,8 @@ class Overlay:
     def _drag_start(self, e):
         if not getattr(self, "drag_enabled", False):
             return
-        self._dx = e.x_root - self.win.winfo_x()
-        self._dy = e.y_root - self.win.winfo_y()
+        self._dx = e.x_root - self.win.winfo_rootx()
+        self._dy = e.y_root - self.win.winfo_rooty()
 
     def _drag_move(self, e):
         if not getattr(self, "drag_enabled", False):
@@ -631,6 +638,13 @@ class Overlay:
     def set_drag(self, enabled):
         self.drag_enabled = bool(enabled)
         self._click_through(not self.drag_enabled)
+        if self.drag_enabled:
+            try:
+                self.win.deiconify()
+                self.win.lift()
+                self.win.attributes("-topmost", True)
+            except Exception:
+                pass
         try:
             self.frame.configure(
                 highlightthickness=2 if self.drag_enabled else 0,
@@ -739,15 +753,29 @@ class Bar:
         self.win.overrideredirect(True)
         self.win.attributes("-topmost", True)
         self.win.configure(bg="#141a22")
-        self.win.geometry("+40+40")
+        self._drag_dx = 0
+        self._drag_dy = 0
+        self._dragging = False
+        x = int(app.cfg.get("bar_x", 40))
+        y = int(app.cfg.get("bar_y", 40))
+        self.win.geometry(f"+{x}+{y}")
 
         f = tk.Frame(self.win, bg="#141a22", padx=8, pady=6)
         f.pack()
+        self.handle = tk.Label(
+            f, text="⠿", bg="#141a22", fg="#8b98a8",
+            font=("Segoe UI Symbol", 12), cursor="fleur", padx=3,
+        )
+        self.handle.pack(side="left", padx=(0, 2))
         self.status = tk.Label(
             f, text="启动中…", bg="#141a22", fg="#c9d1d9",
             font=("Microsoft YaHei UI", 9),
         )
         self.status.pack(side="left", padx=(0, 8))
+        for w in (self.handle, self.win, f, self.status):
+            w.bind("<ButtonPress-1>", self._start_move)
+            w.bind("<B1-Motion>", self._move)
+            w.bind("<ButtonRelease-1>", self._end_move)
 
         def mk(text, cmd):
             b = tk.Button(
@@ -768,20 +796,66 @@ class Bar:
         mk("复习", app.open_review)
         mk("词本", app.open_log)
         mk("×", app.quit)
+        self.win.after(200, self._clamp_position)
+        self.win.after(300, self._keep_top)
 
-        for w in (self.win, f, self.status):
-            w.bind("<Button-1>", self._press)
-            w.bind("<B1-Motion>", self._drag)
-        self._ox = self._oy = 0
+    def _raise(self):
+        try:
+            self.win.lift()
+            self.win.attributes("-topmost", True)
+            hwnd = ctypes.windll.user32.GetParent(self.win.winfo_id()) or self.win.winfo_id()
+            ctypes.windll.user32.SetWindowPos(
+                hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010
+            )
+        except Exception:
+            pass
 
-    def _press(self, e):
-        self._ox, self._oy = e.x_root, e.y_root
+    def _keep_top(self):
+        self._raise()
+        try:
+            self.win.after(3000, self._keep_top)
+        except Exception:
+            pass
 
-    def _drag(self, e):
-        dx, dy = e.x_root - self._ox, e.y_root - self._oy
-        self._ox, self._oy = e.x_root, e.y_root
-        x, y = self.win.winfo_x() + dx, self.win.winfo_y() + dy
-        self.win.geometry(f"+{x}+{y}")
+    def _clamp_position(self):
+        try:
+            self.win.update_idletasks()
+            bw = max(120, self.win.winfo_reqwidth())
+            bh = max(30, self.win.winfo_reqheight())
+            vx, vy, vw, vh = virtual_screen()
+            sw = max(1, self.win.winfo_screenwidth())
+            sh = max(1, self.win.winfo_screenheight())
+            scale = max(vw / sw, vh / sh)
+            vx, vy, vw, vh = (int(v / scale) for v in (vx, vy, vw, vh))
+            x = max(vx, min(int(self.win.winfo_x()), vx + vw - bw))
+            y = max(vy, min(int(self.win.winfo_y()), vy + vh - bh))
+            self.win.geometry(f"+{x}+{y}")
+            return x, y
+        except Exception:
+            return self.win.winfo_x(), self.win.winfo_y()
+
+    def _start_move(self, e):
+        self._dragging = True
+        self._drag_dx = e.x_root - self.win.winfo_rootx()
+        self._drag_dy = e.y_root - self.win.winfo_rooty()
+        try:
+            self.win.lift()
+        except Exception:
+            pass
+
+    def _move(self, e):
+        x = e.x_root - self._drag_dx
+        y = e.y_root - self._drag_dy
+        self.win.geometry(f"+{int(x)}+{int(y)}")
+
+    def _end_move(self, e):
+        if not getattr(self, "_dragging", False):
+            return
+        self._dragging = False
+        x, y = self._clamp_position()
+        self.app.cfg["bar_x"] = int(x)
+        self.app.cfg["bar_y"] = int(y)
+        save_cfg(self.app.cfg)
 
     def set_status(self, text):
         self.status.configure(text=text)
