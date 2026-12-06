@@ -13,6 +13,8 @@ import ctypes
 import random
 import hashlib
 import difflib
+import shutil
+import zipfile
 import threading
 from datetime import datetime
 
@@ -21,7 +23,7 @@ import mss
 import cv2
 import requests
 import tkinter as tk
-from tkinter import ttk, filedialog
+from tkinter import ttk, filedialog, messagebox
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CFG_PATH = os.path.join(BASE_DIR, "config.json")
@@ -29,6 +31,7 @@ GLOSSARY_PATH = os.path.join(BASE_DIR, "glossary.json")
 LOG_DIR = os.path.join(BASE_DIR, "notes")
 CACHE_PATH = os.path.join(BASE_DIR, "translation_cache.json")
 SCRIPT_PATH = os.path.join(BASE_DIR, "剧情原文.txt")
+CACHE_VERSION = 2
 
 BG = "#0c1016"
 SRC_FG = "#c3ccd8"
@@ -73,11 +76,15 @@ def system_prompt(glossary):
     return (
         "你是游戏字幕的英语学习助手。用户给你一句游戏简体中文台词。\n"
         "请完成：\n"
-        "1. 忠实翻译成英文：意思准确、语序自然，但不要添加原文没有的信息、从句或比喻；"
-        "原文是名词短语或省略句时，译文保持同样结构，不要补成完整句子。\n"
+        "1. 先理解整句在游戏语境里的意思，再翻译成自然、地道的英文。"
+        "避免中式英语、逐字直译和翻译腔；省略的主语、谓语按英语习惯补全，"
+        "但不要添加原文没有的信息。保持说话人的语气：口语台词用自然口语，"
+        "叙述用叙述语气。若直译会显得生硬，优先译出语气和意图"
+        "（例如质问“你究竟是什么东西”可译 What exactly are you?，不必逐字译成 thing）。"
+        "翻译后自查一遍：如果有中式英语、搭配错误或时态不一致，改成更自然的表达再输出。\n"
         "2. 写 2-3 条“中文片段 → 英文对应”的对照，对照必须来自译文实际用词；"
         "只做词汇/短语对照，不要解释语法。\n"
-        "3. verbs：按原文顺序列出句中的动词和助动词，照抄原文形式，例如 "
+        "3. verbs：按译文顺序列出句中实际出现的动词和助动词，照抄英文形式，例如 "
         "[\"are\", \"advancing\", \"must\", \"evacuate\"]；名词、形容词不算。\n"
         "4. terms 只列术语表里出现的专有名词，表外的不列。\n"
         f"【术语表】{terms}\n"
@@ -450,11 +457,14 @@ def load_cache():
     try:
         with open(CACHE_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
-        entries = data.get("entries") if isinstance(data, dict) else None
+        if not isinstance(data, dict):
+            return {}
+        if int(data.get("version", 1)) < CACHE_VERSION:
+            return {}
+        entries = data.get("entries")
         if isinstance(entries, dict):
             return entries
-        if isinstance(data, dict):
-            return data
+        return {}
     except Exception:
         pass
     return {}
@@ -464,7 +474,7 @@ def save_cache(entries):
     try:
         tmp = CACHE_PATH + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"version": 1, "entries": entries}, f,
+            json.dump({"version": CACHE_VERSION, "entries": entries}, f,
                       ensure_ascii=False, separators=(",", ":"))
         os.replace(tmp, CACHE_PATH)
     except Exception:
@@ -834,6 +844,7 @@ class Bar:
         mk("预处理", app.open_preprocess)
         mk("复习", app.open_review)
         mk("词本", app.open_log)
+        mk("资源", app.open_resources)
         mk("×", app.quit)
         self.win.after(200, self._clamp_position)
         self.win.after(300, self._keep_top)
@@ -1447,6 +1458,280 @@ class PreprocessWindow:
 
 
 
+class ResourceWindow:
+    """资源管理：查看占用，归档/压缩旧生词本，清理缓存和剧情原文。"""
+
+    def __init__(self, root, app):
+        self.app = app
+        self.win = tk.Toplevel(root)
+        self.win.title("资源管理")
+        self.win.geometry("720x560")
+        self.win.configure(bg=BG)
+        self.win.attributes("-topmost", True)
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+        self.win.after(120, self.win.lift)
+
+        head = tk.Frame(self.win, bg=BG)
+        head.pack(fill="x", padx=14, pady=(14, 4))
+        tk.Label(head, text="资源管理", bg=BG, fg=EN_FG,
+                 font=("Microsoft YaHei UI", 13, "bold")).pack(anchor="w")
+        tk.Label(
+            head,
+            text="生词本按日期排列。选旧日期 → 归档 → 压缩归档，能省磁盘；"
+                 "缓存清空后实时翻译会重新变慢。",
+            bg=BG, fg=NOTE_FG, font=("Microsoft YaHei UI", 9),
+            justify="left", wraplength=680,
+        ).pack(anchor="w", pady=(2, 0))
+
+        self.summary = tk.Label(
+            self.win, text="", bg=BG, fg="#8fd18f", anchor="w",
+            font=("Microsoft YaHei UI", 10), justify="left",
+        )
+        self.summary.pack(fill="x", padx=14, pady=(8, 4))
+
+        body = tk.Frame(self.win, bg=BG)
+        body.pack(fill="both", expand=True, padx=14)
+        self.listbox = tk.Listbox(
+            body, selectmode="extended", bg="#111820", fg="#dbe4ee",
+            selectbackground="#2b4a6b", selectforeground="#ffffff",
+            relief="flat", bd=0, font=("Microsoft YaHei UI", 10),
+            activestyle="none",
+        )
+        sb = ttk.Scrollbar(body, command=self.listbox.yview)
+        self.listbox.configure(yscrollcommand=sb.set)
+        self.listbox.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        foot = tk.Frame(self.win, bg=BG)
+        foot.pack(fill="x", padx=14, pady=8)
+
+        def btn(parent, text, cmd, accent=False):
+            return tk.Button(
+                parent, text=text, command=cmd, relief="flat", bd=0,
+                bg="#1f2937" if not accent else "#2f5d8a",
+                fg="#dbe4ee", activebackground="#2b3a4d",
+                activeforeground="#ffffff", padx=10, pady=4,
+                font=("Microsoft YaHei UI", 9),
+            )
+
+        btn(foot, "打开生词本", self.open_notes).pack(side="left")
+        btn(foot, "归档选中", self.archive_selected).pack(side="left", padx=6)
+        btn(foot, "归档已掌握", self.archive_mastered).pack(side="left")
+        btn(foot, "压缩归档（删原文件）", self.compress_archive).pack(side="left", padx=6)
+        btn(foot, "刷新", self.refresh).pack(side="right")
+
+        tools = tk.Frame(self.win, bg=BG)
+        tools.pack(fill="x", padx=14, pady=(0, 10))
+        btn(tools, "清理翻译缓存", self.clear_cache).pack(side="left")
+        btn(tools, "删除剧情原文", self.delete_script).pack(side="left", padx=6)
+        btn(tools, "打开工具文件夹", self.open_base).pack(side="right")
+
+        self.files = []
+        self.refresh()
+
+    def refresh(self):
+        self.listbox.delete(0, "end")
+        self.files = []
+        notes_kb = 0
+        if os.path.isdir(LOG_DIR):
+            for name in sorted(os.listdir(LOG_DIR), reverse=True):
+                if not name.lower().endswith(".md"):
+                    continue
+                path = os.path.join(LOG_DIR, name)
+                try:
+                    size = os.path.getsize(path)
+                except Exception:
+                    continue
+                notes_kb += size
+                self.files.append(path)
+                self.listbox.insert("end", f"{name}    {size / 1024:.1f} KB")
+        cache_n = len(self.app.cache)
+        cache_kb = os.path.getsize(CACHE_PATH) / 1024 if os.path.exists(CACHE_PATH) else 0
+        script_kb = os.path.getsize(SCRIPT_PATH) / 1024 if os.path.exists(SCRIPT_PATH) else 0
+        self.summary.configure(
+            text=f"生词本：{len(self.files)} 个文件，共 {notes_kb / 1024:.1f} KB    "
+                 f"翻译缓存：{cache_n} 句，{cache_kb:.1f} KB    "
+                 f"剧情原文：{script_kb:.1f} KB"
+        )
+
+    def selected_paths(self):
+        return [self.files[i] for i in self.listbox.curselection() if i < len(self.files)]
+
+    def open_notes(self):
+        try:
+            os.makedirs(LOG_DIR, exist_ok=True)
+            os.startfile(LOG_DIR)
+        except Exception as e:
+            messagebox.showerror("打开失败", str(e), parent=self.win)
+
+    def open_base(self):
+        try:
+            os.startfile(BASE_DIR)
+        except Exception as e:
+            messagebox.showerror("打开失败", str(e), parent=self.win)
+
+    def archive_selected(self):
+        paths = self.selected_paths()
+        if not paths:
+            messagebox.showinfo("没有选中", "先在列表里选要归档的日期。", parent=self.win)
+            return
+        dest_dir = os.path.join(BASE_DIR, "归档")
+        os.makedirs(dest_dir, exist_ok=True)
+        moved = 0
+        for src in paths:
+            try:
+                name = os.path.basename(src)
+                dest = os.path.join(dest_dir, name)
+                if os.path.exists(dest):
+                    stem, ext = os.path.splitext(name)
+                    dest = os.path.join(dest_dir, f"{stem}-{datetime.now():%H%M%S}{ext}")
+                shutil.move(src, dest)
+                moved += 1
+            except Exception as e:
+                messagebox.showerror("归档失败", f"{os.path.basename(src)}\n{e}", parent=self.win)
+                break
+        self.refresh()
+        messagebox.showinfo("归档完成", f"已移动 {moved} 个文件到 归档/。", parent=self.win)
+
+    def archive_mastered(self):
+        mastery = load_mastery()
+        mastered = {k for k, v in mastery.items()
+                    if isinstance(v, dict) and v.get("mastered")}
+        if not mastered:
+            messagebox.showinfo(
+                "没有已掌握", "先在复习窗里点「记住了」，这里才能归档。",
+                parent=self.win,
+            )
+            return
+        if not os.path.isdir(LOG_DIR):
+            return
+        if not messagebox.askyesno(
+            "归档已掌握",
+            "把生词本里已标记「记住了」的句子移到 归档/已掌握.md？\n"
+            "原文件会删除这些句子，之后可再解压归档找回。",
+            parent=self.win,
+        ):
+            return
+        dest_dir = os.path.join(BASE_DIR, "归档")
+        os.makedirs(dest_dir, exist_ok=True)
+        archive_path = os.path.join(dest_dir, "已掌握.md")
+        chunks = []
+        moved = 0
+        for name in sorted(os.listdir(LOG_DIR), reverse=True):
+            if not name.lower().endswith(".md"):
+                continue
+            path = os.path.join(LOG_DIR, name)
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    text = f.read()
+            except Exception:
+                continue
+            parts = re.split(r"(?m)^## ", text)
+            if len(parts) <= 1:
+                continue
+            kept = [parts[0].rstrip()]
+            file_moved = 0
+            for block in parts[1:]:
+                section = "## " + block
+                m_src = re.search(r"\*\*原文\*\*：([^\n]+)", section)
+                m_en = re.search(r"\*\*英文\*\*：([^\n]+)", section)
+                if m_src and m_en:
+                    src = m_src.group(1).strip()
+                    en = m_en.group(1).strip()
+                    key = hashlib.sha1((src + "|" + en).encode("utf-8")).hexdigest()[:16]
+                    if key in mastered:
+                        chunks.append(section.strip())
+                        moved += 1
+                        file_moved += 1
+                        continue
+                kept.append(section.rstrip())
+            if file_moved:
+                try:
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write("\n\n".join(kept).rstrip() + "\n")
+                except Exception:
+                    pass
+        if chunks:
+            try:
+                with open(archive_path, "a", encoding="utf-8") as f:
+                    f.write("\n\n".join(chunks).rstrip() + "\n")
+            except Exception as e:
+                messagebox.showerror("写入失败", str(e), parent=self.win)
+                return
+        self.refresh()
+        messagebox.showinfo(
+            "归档完成", f"已归档 {moved} 句到 归档/已掌握.md。",
+            parent=self.win,
+        )
+
+    def compress_archive(self):
+        dest_dir = os.path.join(BASE_DIR, "归档")
+        if not os.path.isdir(dest_dir):
+            messagebox.showinfo("没有归档", "先归档旧生词本，再压缩。", parent=self.win)
+            return
+        files = [os.path.join(dest_dir, n) for n in os.listdir(dest_dir)
+                 if os.path.isfile(os.path.join(dest_dir, n))]
+        if not files:
+            messagebox.showinfo("没有归档", "归档文件夹是空的。", parent=self.win)
+            return
+        if not messagebox.askyesno(
+            "压缩归档",
+            f"把 {len(files)} 个归档文件压成一个 zip，并删除原文件？\n"
+            "之后要复习旧内容，解压这个 zip 即可。",
+            parent=self.win,
+        ):
+            return
+        zip_path = os.path.join(dest_dir, f"生词本归档-{datetime.now():%Y%m%d-%H%M%S}.zip")
+        try:
+            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
+                for path in files:
+                    z.write(path, os.path.basename(path))
+            for path in files:
+                os.remove(path)
+        except Exception as e:
+            messagebox.showerror("压缩失败", str(e), parent=self.win)
+            return
+        messagebox.showinfo("压缩完成", f"已生成：\n{zip_path}", parent=self.win)
+
+    def clear_cache(self):
+        if not messagebox.askyesno(
+            "清理翻译缓存",
+            "清空后，之前翻过的句子不再秒出，会重新调用模型。确定？",
+            parent=self.win,
+        ):
+            return
+        with self.app.cache_lock:
+            self.app.cache = {}
+        self.app.save_cache()
+        self.refresh()
+        messagebox.showinfo("已清理", "翻译缓存已清空。", parent=self.win)
+
+    def delete_script(self):
+        if not os.path.exists(SCRIPT_PATH):
+            messagebox.showinfo("没有文件", "剧情原文.txt 还不存在。", parent=self.win)
+            return
+        if not messagebox.askyesno(
+            "删除剧情原文",
+            "删除 剧情原文.txt？已经写入缓存的译文不受影响。",
+            parent=self.win,
+        ):
+            return
+        try:
+            os.remove(SCRIPT_PATH)
+        except Exception as e:
+            messagebox.showerror("删除失败", str(e), parent=self.win)
+            return
+        self.refresh()
+
+    def close(self):
+        self.app.res = None
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -1461,6 +1746,7 @@ class App:
         self.ui_q = queue.Queue()
         self.review = None
         self.pre = None
+        self.res = None
         self.cache_lock = threading.Lock()
         self.cache = load_cache()
         self.collecting = False
@@ -1694,6 +1980,17 @@ class App:
         except Exception:
             pass
         self.pre = PreprocessWindow(self.root, self)
+
+    def open_resources(self):
+        try:
+            if self.res is not None and self.res.win.winfo_exists():
+                self.res.win.deiconify()
+                self.res.win.lift()
+                self.res.refresh()
+                return
+        except Exception:
+            pass
+        self.res = ResourceWindow(self.root, self)
 
     def submit(self, text):
         norm = norm_key(text)
