@@ -467,6 +467,44 @@ def norm_key(text):
     return re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]", "", text or "")
 
 
+def clean_ocr_text(text):
+    """只收拾 OCR 的重复虚词/标点，不改正常叠词（人人、天天、看看）。"""
+    text = (text or "").strip()
+    text = re.sub(r"([是的了在和不就都也又很还只我你他她它这那哪谁])\1+", r"\1", text)
+    text = re.sub(r"([，。！？；：、])\1+", r"\1", text)
+    return text
+
+
+def ocr_quality(text):
+    """给两次 OCR 结果打分：完整句、汉字多、重复字少的优先。"""
+    text = clean_ocr_text(text)
+    if not text:
+        return -999
+    score = len(CJK_RE.findall(text)) * 2
+    if re.search(r"[。！？…]$", text):
+        score += 8
+    elif re.search(r"[，、；：]$", text):
+        score += 1
+    score -= len(re.findall(r"(.)\1", text)) * 2
+    return score
+
+
+def pick_better_ocr(a, b, prefer_b=False):
+    a, b = clean_ocr_text(a), clean_ocr_text(b)
+    if not a:
+        return b
+    if not b:
+        return a
+    ka = (ocr_quality(a), len(a))
+    kb = (ocr_quality(b), len(b))
+    if kb > ka:
+        return b
+    if ka > kb:
+        return a
+    # 同分时优先第二次（放大图）结果：小字/形近字通常更准
+    return b if (prefer_b and b != a) else a
+
+
 def load_cache():
     if not os.path.exists(CACHE_PATH):
         return {}
@@ -556,14 +594,25 @@ class Ocr:
             text_score=0.32,
         )
 
-    def read(self, img_bgr):
+    @staticmethod
+    def _overlap(a, b):
+        """两个框的交集占较小框的比例；用来丢掉同一行的重复框。"""
+        ax1, ay1, ax2, ay2 = a
+        bx1, by1, bx2, by2 = b
+        iw = max(0, min(ax2, bx2) - max(ax1, bx1))
+        ih = max(0, min(ay2, by2) - max(ay1, by1))
+        inter = iw * ih
+        small = min((ax2 - ax1) * (ay2 - ay1), (bx2 - bx1) * (by2 - by1))
+        return inter / small if small > 0 else 0.0
+
+    def _read_once(self, img_bgr):
         try:
             result, _ = self.engine(img_bgr)
         except Exception:
             return ""
         if not result:
             return ""
-        items = []
+        raw = []
         for box, text, score in result:
             if score is not None and float(score) < 0.30:
                 continue
@@ -574,19 +623,38 @@ class Ocr:
             if not CJK_RE.search(text) and len(text) <= 2:
                 continue
             try:
-                ys = [p[1] for p in box]
                 xs = [p[0] for p in box]
-                items.append((min(ys), min(xs), text))
+                ys = [p[1] for p in box]
+                rect = (min(xs), min(ys), max(xs), max(ys))
             except Exception:
-                items.append((0, 0, text))
-        items.sort(key=lambda t: (round(t[0] / 18.0), t[1]))
-        text = " ".join(t for _, _, t in items)
+                rect = (0, 0, 0, 0)
+            raw.append((len(text), float(score or 0), rect, text))
+        # 同一行经常被检出“整行 + 半行”两个框，直接拼接会出现“是是”这种重复。
+        # 文本长的优先，和已保留框重叠超过 60% 的短框丢掉。
+        kept = []
+        for n, score, rect, text in sorted(raw, key=lambda x: (x[0], x[1]), reverse=True):
+            if any(self._overlap(rect, k[2]) > 0.60 for k in kept):
+                continue
+            kept.append((n, score, rect, text))
+        kept.sort(key=lambda x: (round(x[2][1] / 18.0), x[2][0]))
+        text = " ".join(t for _, _, _, t in kept)
         text = re.sub(r"\s+", " ", text)
         text = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", text)
         text = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[，。！？、；：,.!?])", "", text)
         text = re.sub(r"(?<=[，。！？、；：,.!?])\s+(?=[\u4e00-\u9fff])", "", text)
         text = re.sub(r"[·….]{2,}\s*$", "……", text)
-        return text.strip()
+        return clean_ocr_text(text.strip())
+
+    def read(self, img_bgr):
+        text = self._read_once(img_bgr)
+        # 小字/艺术字放大 2 倍再读一次：实测能把“蒙绕”读回“萦绕”，
+        # 只多花约 30ms，所以每次都用放大图做第二意见。
+        try:
+            up = cv2.resize(img_bgr, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+            text2 = self._read_once(up)
+        except Exception:
+            text2 = ""
+        return pick_better_ocr(text, text2, prefer_b=True)
 
 
 class Translator:
@@ -1886,8 +1954,7 @@ class App:
                                       "width": int(w), "height": int(h)})
                         )[:, :, :3]
                         text2 = self.ocr.read(frame2)
-                        if len(text2) > len(text):
-                            text = text2
+                        text = pick_better_ocr(text, text2)
                     except Exception:
                         pass
                     dirty = False
