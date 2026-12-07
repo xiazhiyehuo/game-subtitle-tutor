@@ -82,11 +82,14 @@ def system_prompt(glossary):
         "叙述用叙述语气。若直译会显得生硬，优先译出语气和意图"
         "（例如质问“你究竟是什么东西”可译 What exactly are you?，不必逐字译成 thing）。"
         "翻译后自查一遍：如果有中式英语、搭配错误或时态不一致，改成更自然的表达再输出。"
+        "译文必须是纯英文：除术语表里的专有名词外，不要把任何汉字留在译文里；"
+        "校训、成语、口号按整体意思译，不要逐字保留中文；"
+        "不要把普通中文词（如“天地”“之人”）当成专有名词保留。"
         "“有什么意义”不要逐字译成 what meaning is there，优先用 What's the point of...。\n"
         "2. 写 2-3 条“中文片段 → 英文对应”的对照，对照必须来自译文实际用词；"
         "只做词汇/短语对照，不要解释语法。\n"
-        "3. verbs：按译文顺序列出句中实际出现的动词和助动词，照抄英文形式，例如 "
-        "[\"are\", \"advancing\", \"must\", \"evacuate\"]；名词、形容词不算。\n"
+        "3. verbs：按译文顺序列出整句实际出现的动词和助动词，包括引号、从句里的动词；"
+        "照抄英文形式，例如 [\"are\", \"advancing\", \"must\", \"evacuate\"]；名词、形容词不算。\n"
         "4. terms 只列术语表里出现的专有名词，表外的不列。\n"
         f"【术语表】{terms}\n"
         "只输出 JSON，格式："
@@ -159,7 +162,7 @@ speak spend spread steal strike strip swim teach throw wake wear win write withd
 evacuate advance retreat devour linger cross consume swallow protect survive destroy infect corrupt
 awaken escape rescue save defend attack pursue capture release arrive return leave stay wait hurry
 move reach enter open close lock fire kill die live breathe remember love fear hope believe trust
-need want try fail search look watch listen touch carry receive fix clean wash cook drink walk jump
+need want try fail search explore approach look watch listen touch carry receive fix clean wash cook drink walk jump
 climb travel follow guide hide cover turn change remain seem appear happen exist belong decide plan
 prepare promise refuse accept allow order command warn explain describe report announce confirm deny
 admit agree argue discuss join repeat finish continue start stop end rise sink hang drop lift push
@@ -308,7 +311,7 @@ def analyze_english(sentence, verb_words=None):
             items.append((i, w, lw, "情态动词"))
         elif strict and not _allowed(lw):
             continue
-        elif i > 0 and w[:1].isupper():
+        elif i > 0 and w[:1].isupper() and lw not in VERBS:
             # 句中大写词多为专有名词（如 the Corrupted），不当动词处理
             continue
         elif lw in IRREG_REV:
@@ -632,7 +635,9 @@ def parse_json_reply(s):
         s = re.sub(r"\s*```$", "", s)
     try:
         d = json.loads(s)
+        parsed_ok = True
     except Exception:
+        parsed_ok = False
         m = re.search(r"\{.*\}", s, re.S)
         try:
             d = json.loads(m.group(0)) if m else {}
@@ -640,6 +645,20 @@ def parse_json_reply(s):
             d = {}
     if not isinstance(d, dict):
         d = {}
+    if not parsed_ok:
+        # 模型有时会在英文里塞未转义的引号，导致 JSON 非法；
+        # 按固定字段顺序把 en 整段抠出来，避免整句变成原始 JSON。
+        m = re.search(r'"en"\s*:\s*"(.*?)(?:"|\')\s*,\s*"notes"', s, re.S)
+        if m:
+            d["en"] = m.group(1)
+            if not d.get("notes"):
+                m_n = re.search(r'"notes"\s*:\s*\[(.*?)\]\s*,\s*"verbs"', s, re.S)
+                if m_n:
+                    d["notes"] = re.findall(r'"((?:[^"\\]|\\.)*)"', m_n.group(1))
+            if not d.get("verbs"):
+                m_v = re.search(r'"verbs"\s*:\s*\[(.*?)\]', s, re.S)
+                if m_v:
+                    d["verbs"] = re.findall(r'"((?:[^"\\]|\\.)*)"', m_v.group(1))
     if not d.get("en"):
         d["en"] = s[:300]
     notes = []
@@ -667,7 +686,7 @@ def parse_json_reply(s):
                     if cn.strip() and en.strip():
                         terms.append({"cn": cn.strip(), "en": en.strip()})
                     break
-    d["terms"] = terms[:6]
+    d["terms"] = [t for t in terms if t.get("cn") in GLOSSARY][:6]
     return d
 
 
@@ -752,23 +771,62 @@ class Translator:
         self.cfg = cfg
         self.glossary = load_glossary()
 
-    def translate(self, text):
+    def _request(self, text, system_prompt, json_mode=True):
         base = self.cfg["ollama"].rstrip("/")
         payload = {
             "model": self.cfg["model"],
             "messages": [
-                {"role": "system", "content": system_prompt(self.glossary)},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": text},
             ],
             "stream": False,
-            "format": "json",
             "keep_alive": "30m",
             "options": {"temperature": 0.1, "num_predict": 260},
         }
+        if json_mode:
+            payload["format"] = "json"
         r = requests.post(base + "/api/chat", json=payload, timeout=60)
         r.raise_for_status()
         content = (r.json().get("message") or {}).get("content") or ""
         return parse_json_reply(content)
+
+    def translate(self, text):
+        # 中文引号会让模型在 JSON 字符串里输出未转义的 "，直接把 JSON 截断；
+        # 送给模型前统一换成单引号，显示仍用原文。
+        model_text = re.sub(r"[“”「」『』]", "'", text or "")
+        # Ollama 的 JSON 模式遇到引号句会偶发 500，这类句子改用普通模式，
+        # 提示词本身仍要求只输出 JSON，parse_json_reply 仍能解析。
+        json_mode = not bool(re.search(r"[“”「」『』']", text or ""))
+        try:
+            data = self._request(model_text, system_prompt(self.glossary), json_mode=json_mode)
+        except requests.HTTPError:
+            # JSON 模式偶发 500，退回普通模式再试一次
+            data = self._request(model_text, system_prompt(self.glossary), json_mode=False)
+        # 模型偶尔会把“天地/之人”这类词原样留在英文里；发现汉字就重试一次
+        if CJK_RE.search((data.get("en") or "")):
+            fix_prompt = (system_prompt(self.glossary) + "\n【重要】上一版译文残留了汉字，"
+                          "请把残留中文全部译成英文；除术语表专有名词外，译文里不得出现汉字。")
+            try:
+                data = self._request(model_text, fix_prompt, json_mode=json_mode)
+            except Exception:
+                pass
+        # 兜底：模型仍把最常见的中文实词留在句子里时，直接换成英文
+        en = data.get("en") or ""
+        if CJK_RE.search(en):
+            en = en.replace("天地", " world").replace("之人", " people")
+            en = re.sub(r"\s+", " ", en).strip()
+            data["en"] = en
+        # 引号里的校训/口号，模型常不把其中的动词算进 verbs；补上常见动词
+        quoted = " ".join(re.findall(r"['\"]([^'\"]{1,160})['\"]", data.get("en") or ""))
+        if not quoted and "'" in (data.get("en") or ""):
+            quoted = (data.get("en") or "").split("'", 1)[1]
+        have = set(str(v).lower() for v in (data.get("verbs") or []))
+        for w in re.findall(r"[A-Za-z]+", quoted):
+            lw = w.lower()
+            if lw in VERBS and lw not in have:
+                data.setdefault("verbs", []).append(w)
+                have.add(lw)
+        return data
 
 
 class Overlay:
