@@ -971,11 +971,9 @@ class Bar:
             self.win.update_idletasks()
             bw = max(120, self.win.winfo_reqwidth())
             bh = max(30, self.win.winfo_reqheight())
+            # 这里必须用“整个虚拟桌面”的物理坐标，不能再按主屏宽高缩一次，
+            # 否则副屏 x=2560 会被压回主屏右边缘，看起来就是“跳回来”。
             vx, vy, vw, vh = virtual_screen()
-            sw = max(1, self.win.winfo_screenwidth())
-            sh = max(1, self.win.winfo_screenheight())
-            scale = max(vw / sw, vh / sh)
-            vx, vy, vw, vh = (int(v / scale) for v in (vx, vy, vw, vh))
             x = max(vx, min(int(self.win.winfo_x()), vx + vw - bw))
             y = max(vy, min(int(self.win.winfo_y()), vy + vh - bh))
             self.win.geometry(f"+{x}+{y}")
