@@ -38,6 +38,7 @@ SRC_FG = "#c3ccd8"
 EN_FG = "#ffffff"
 NOTE_FG = "#9fb3c8"
 ERR_FG = "#ff9a9a"
+WARN_FG = "#ffb86b"
 
 DEFAULT_CFG = {
     "region": None,
@@ -639,6 +640,40 @@ def save_cache(entries):
         pass
 
 
+def quality_flags(src, data):
+    """实时规则版质检：只标“值得人看一眼”的句子，不假装能判对错。"""
+    flags = []
+    src = (src or "").strip()
+    en = (data.get("en") or "").strip()
+    if not en:
+        flags.append("译文为空")
+        return flags
+    if CJK_RE.search(en):
+        flags.append("英文残留汉字")
+    if data.get("_fallback"):
+        flags.append("模型 JSON 不完整")
+    words = re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)?", en)
+    cn_len = len(CJK_RE.findall(src))
+    if cn_len >= 6 and len(words) <= 2:
+        flags.append("译文过短")
+    elif cn_len >= 10 and len(en) < max(8, cn_len * 0.35):
+        flags.append("译文明显偏短")
+    analysis = data.get("analysis") or {}
+    tense = str(analysis.get("tense") or "")
+    # 很短的台词/感叹/省略句本来就可能没有完整主谓，不要一律报警
+    if cn_len >= 10 and len(words) >= 5:
+        if "无明显谓语" in tense or "句子片段" in tense:
+            flags.append("语法：缺完整谓语")
+        if not analysis.get("verbs"):
+            flags.append("语法：未识别到动词")
+    if re.search(r"\b(?:Eight Cries|Eight Cry|Eightcrying|Bakku|Shiwa|Hachi-koo|Ba Kue)\b", en, re.I):
+        flags.append("专名译法可能未统一")
+    if "构造体" in src and re.search(r"\bconstruct\b", en):
+        flags.append("术语 Construct 未大写")
+    return flags
+
+
+
 def parse_json_reply(s):
     s = (s or "").strip()
     if s.startswith("```"):
@@ -656,6 +691,7 @@ def parse_json_reply(s):
             d = {}
     if not isinstance(d, dict):
         d = {}
+    d["_fallback"] = not parsed_ok
     if not parsed_ok:
         # 模型有时会在英文里塞未转义的引号，导致 JSON 非法；
         # 按固定字段顺序把 en 整段抠出来，避免整句变成原始 JSON。
@@ -1018,6 +1054,8 @@ class Overlay:
             elif isinstance(t, str) and t.strip():
                 terms.append(t.strip())
         lines = []
+        if data.get("flags"):
+            lines.append("⚠ 可疑：" + "；".join(data["flags"]))
         if analysis.get("tense"):
             voice = "；语态：" + analysis["voice"] if analysis.get("voice") == "被动" else ""
             lines.append("时态：" + analysis["tense"] + voice)
@@ -1028,21 +1066,22 @@ class Overlay:
             lines.append("· 术语：" + "；".join(terms))
         self.lbl_src.configure(text=src)
         self.lbl_en.configure(text=en, fg=EN_FG)
-        self.lbl_note.configure(text="\n".join(lines) if lines else "")
+        self.lbl_note.configure(text="\n".join(lines) if lines else "",
+                               fg=WARN_FG if data.get("flags") else NOTE_FG)
         self.win.deiconify()
         self.place()
 
     def show_status(self, text):
         self.lbl_src.configure(text="")
         self.lbl_en.configure(text=text, fg=EN_FG)
-        self.lbl_note.configure(text="")
+        self.lbl_note.configure(text="", fg=NOTE_FG)
         self.win.deiconify()
         self.place()
 
     def show_error(self, text):
         self.lbl_src.configure(text="")
         self.lbl_en.configure(text="翻译失败：" + text[:120], fg=ERR_FG)
-        self.lbl_note.configure(text="")
+        self.lbl_note.configure(text="", fg=NOTE_FG)
         self.win.deiconify()
         self.place()
 
@@ -2170,11 +2209,12 @@ class App:
             out["verbs"] = list(item.get("verbs") or [])
             out["terms"] = list(item.get("terms") or [])
             # 语法规则会更新，旧缓存里的分析可能是错的；每次命中都用当前规则重算
-            out["analysis"] = analyze_english(out.get("en", ""), out.get("verbs"))
+            out["analysis"] = analyze_english(out.get("en", ""), None)
+            out["flags"] = quality_flags(out.get("src", ""), out)
             out["_cached"] = True
             out["_logged"] = bool(item.get("logged"))
         if not out["analysis"]:
-            out["analysis"] = analyze_english(out.get("en", ""), out.get("verbs"))
+            out["analysis"] = analyze_english(out.get("en", ""), None)
         return out
 
     def cache_put(self, key, src, data, persist=True):
@@ -2301,6 +2341,7 @@ class App:
             try:
                 data = self.translator.translate(text)
                 data["analysis"] = analyze_english(data.get("en", ""), data.get("verbs"))
+                data["flags"] = quality_flags(text, data)
                 if re.search(r"[。！？!?…][\"'”’」』]?$", text.strip()):
                     self.cache_put(norm_key(text), text, data)
                 self.ui_q.put(("result", (text, data)))
@@ -2351,6 +2392,8 @@ class App:
                 f.write(f"## {datetime.now().strftime('%H:%M:%S')}\n")
                 f.write(f"**原文**：{src}\n\n")
                 f.write(f"**英文**：{data.get('en', '')}\n\n")
+                if data.get("flags"):
+                    f.write(f"**可疑**：{'；'.join(data['flags'])}\n\n")
                 analysis = data.get("analysis") or {}
                 if analysis.get("tense"):
                     f.write(f"**时态**：{analysis['tense']}\n\n")
