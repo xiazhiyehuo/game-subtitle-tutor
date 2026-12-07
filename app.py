@@ -76,12 +76,21 @@ def system_prompt(glossary):
     terms = "；".join(f"{k}={v}" for k, v in glossary.items()) or "（无）"
     return (
         "你是游戏字幕的英语学习助手。用户给你一句游戏简体中文台词。\n"
+        "如果输入里带【前文】，前文只用来理解指代、称呼和省略，不要翻译前文，"
+        "只输出【当前句】的英文。\n"
         "请完成：\n"
         "1. 先理解整句在游戏语境里的意思，再翻译成自然、地道的英文。"
         "避免中式英语、逐字直译和翻译腔；省略的主语、谓语按英语习惯补全，"
         "但不要添加原文没有的信息。保持说话人的语气：口语台词用自然口语，"
         "叙述用叙述语气。若直译会显得生硬，优先译出语气和意图"
         "（例如质问“你究竟是什么东西”可译 What exactly are you?，不必逐字译成 thing）。"
+        "指人时不要用 it：女儿、儿子、女孩、男孩等明确性别时用 she/he，"
+        "不要因为中文省略主语就一律补 it。"
+        "对话里回应对方时，中文省略的主语常常是 you：如果前文是对方在说自己"
+        "（例如“我并不是她的女儿，只是寄宿在老师家的学生”），当前句“原来如此，我还以为肯定是女儿来着”"
+        "应译 I see. I thought you were definitely her daughter.，不要补成 it 或 my。"
+        "亲属称谓不要擅自加 my/your/his/her：只有前文明确说话人与对方的关系时才用所有格，"
+        "否则按上下文用 the/a，或保留原文的模糊性；不要凭空添加“我的”。"
         "翻译后自查一遍：如果有中式英语、搭配错误或时态不一致，改成更自然的表达再输出。"
         "译文必须是纯英文：除术语表里的专有名词外，不要把任何汉字留在译文里；"
         "校训、成语、口号按整体意思译，不要逐字保留中文；"
@@ -837,24 +846,37 @@ class Translator:
         content = (r.json().get("message") or {}).get("content") or ""
         return parse_json_reply(content)
 
-    def translate(self, text):
+    def translate(self, text, context=None):
         # 中文引号会让模型在 JSON 字符串里输出未转义的 "，直接把 JSON 截断；
         # 送给模型前统一换成单引号，显示仍用原文。
         model_text = re.sub(r"[“”「」『』]", "'", text or "")
+        # 带上最近 2 句前文，帮助模型判断“女儿/他/她/那家伙”等指代；
+        # 前文只作理解用，提示词明确要求只翻译当前句。
+        ctx = [c for c in (context or []) if c and c.strip()][-2:]
+        ctx = [re.sub(r"[“”「」『』]", "'", c) for c in ctx]
+        if ctx:
+            user_text = (
+                "【前文，只帮助理解，不要翻译】\n"
+                + "\n".join("- " + c for c in ctx)
+                + "\n【当前句，只翻译这一句】\n"
+                + model_text
+            )
+        else:
+            user_text = model_text
         # Ollama 的 JSON 模式遇到引号句会偶发 500，这类句子改用普通模式，
         # 提示词本身仍要求只输出 JSON，parse_json_reply 仍能解析。
         json_mode = not bool(re.search(r"[“”「」『』']", text or ""))
         try:
-            data = self._request(model_text, system_prompt(self.glossary), json_mode=json_mode)
+            data = self._request(user_text, system_prompt(self.glossary), json_mode=json_mode)
         except requests.HTTPError:
             # JSON 模式偶发 500，退回普通模式再试一次
-            data = self._request(model_text, system_prompt(self.glossary), json_mode=False)
+            data = self._request(user_text, system_prompt(self.glossary), json_mode=False)
         # 模型偶尔会把“天地/之人”这类词原样留在英文里；发现汉字就重试一次
         if CJK_RE.search((data.get("en") or "")):
             fix_prompt = (system_prompt(self.glossary) + "\n【重要】上一版译文残留了汉字，"
                           "请把残留中文全部译成英文；除术语表专有名词外，译文里不得出现汉字。")
             try:
-                data = self._request(model_text, fix_prompt, json_mode=json_mode)
+                data = self._request(user_text, fix_prompt, json_mode=json_mode)
             except Exception:
                 pass
         # 兜底：模型仍把最常见的中文实词留在句子里时，直接换成英文
@@ -1693,7 +1715,8 @@ class PreprocessWindow:
                 skipped += 1
             else:
                 try:
-                    data = self.app.translator.translate(s)
+                    ctx = lines[max(0, i - 3):i - 1]
+                    data = self.app.translator.translate(s, context=ctx)
                     data["analysis"] = analyze_english(
                         data.get("en", ""), data.get("verbs")
                     )
@@ -2037,6 +2060,7 @@ class App:
         self.paused = False
         self.region = tuple(self.cfg["region"]) if self.cfg.get("region") else None
         self.last_norm = ""
+        self.recent_src = []
         self.job_q = queue.Queue(maxsize=1)
         self.ui_q = queue.Queue()
         self.review = None
@@ -2085,6 +2109,8 @@ class App:
             self.region = region
             self.cfg["region"] = list(region)
             save_cfg(self.cfg)
+            self.recent_src = []
+            self.last_norm = ""
             self.bar.set_status(f"区域 {region[2]}x{region[3]}")
             self.overlay.show_status("已就绪 · 等字幕出现")
         else:
@@ -2308,6 +2334,13 @@ class App:
             pass
         self.res = ResourceWindow(self.root, self)
 
+    def remember_context(self, text):
+        text = (text or "").strip()
+        if not text:
+            return
+        self.recent_src.append(text)
+        self.recent_src = self.recent_src[-3:]
+
     def submit(self, text, force=False):
         norm = norm_key(text)
         if not norm:
@@ -2317,6 +2350,7 @@ class App:
         self.last_norm = norm
         cached = None if force else self.cache_get(norm)
         if cached:
+            self.remember_context(text)
             self.ui_q.put(("result", (text, cached)))
             return
         try:
@@ -2339,11 +2373,12 @@ class App:
                 continue
             self.ui_q.put(("status", "翻译中…"))
             try:
-                data = self.translator.translate(text)
+                data = self.translator.translate(text, context=self.recent_src[-2:])
                 data["analysis"] = analyze_english(data.get("en", ""), data.get("verbs"))
                 data["flags"] = quality_flags(text, data)
                 if re.search(r"[。！？!?…][\"'”’」』]?$", text.strip()):
                     self.cache_put(norm_key(text), text, data)
+                self.remember_context(text)
                 self.ui_q.put(("result", (text, data)))
             except Exception as e:
                 self.ui_q.put(("error", str(e)))
