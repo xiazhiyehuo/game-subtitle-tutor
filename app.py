@@ -86,6 +86,9 @@ def system_prompt(glossary):
         "校训、成语、口号按整体意思译，不要逐字保留中文；"
         "不要把普通中文词（如“天地”“之人”）当成专有名词保留；"
         "口号优先简洁自然，例如“趋近完美之人”可译 approach perfection，不必硬译成 perfect person。"
+        "中文“动词+宾语+的+名词”要先判断修饰关系：例如“追着抓走希瓦的构造体”"
+        "是“追着那个抓走希瓦的构造体”，不是“追着并抓走希瓦的构造体”。"
+        "“观察身后的情况”不要逐字译成 check the situation behind，优先用 check what was behind / see what was happening behind。\n"
         "“有什么意义”不要逐字译成 what meaning is there，优先用 What's the point of...。\n"
         "2. 写 2-3 条“中文片段 → 英文对应”的对照，对照必须来自译文实际用词；"
         "只做词汇/短语对照，不要解释语法。\n"
@@ -135,6 +138,8 @@ DEFAULT_GLOSSARY = {
     "构造体": "Construct",
     "保育区": "Nurture Zone",
     "避难所": "Shelter",
+    "八咫": "Yata",
+    "希瓦": "Shiva",
 }
 
 
@@ -163,7 +168,7 @@ speak spend spread steal strike strip swim teach throw wake wear win write withd
 evacuate advance retreat devour linger cross consume swallow protect survive destroy infect corrupt
 awaken escape rescue save defend attack pursue capture release arrive return leave stay wait hurry
 move reach enter open close lock fire kill die live breathe remember love fear hope believe trust
-need want try fail search explore approach look watch listen touch carry receive fix clean wash cook drink walk jump
+need want try fail search explore approach glance chase check look watch listen touch carry receive fix clean wash cook drink walk jump
 climb travel follow guide hide cover turn change remain seem appear happen exist belong decide plan
 prepare promise refuse accept allow order command warn explain describe report announce confirm deny
 admit agree argue discuss join repeat finish continue start stop end rise sink hang drop lift push
@@ -246,7 +251,11 @@ def analyze_english(sentence, verb_words=None):
     n = len(tokens)
     if n == 0:
         return {"tense": "", "verbs": [], "voice": ""}
-    allowed = set(str(v).lower() for v in (verb_words or []) if str(v).strip())
+    allowed = set()
+    for _v in (verb_words or []):
+        for _part in re.split(r"[\s/]+", str(_v).strip()):
+            if _part:
+                allowed.add(_part.lower())
     strict = verb_words is not None
     allowed_bases = set(allowed)
     for _w in list(allowed):
