@@ -81,7 +81,8 @@ def system_prompt(glossary):
         "但不要添加原文没有的信息。保持说话人的语气：口语台词用自然口语，"
         "叙述用叙述语气。若直译会显得生硬，优先译出语气和意图"
         "（例如质问“你究竟是什么东西”可译 What exactly are you?，不必逐字译成 thing）。"
-        "翻译后自查一遍：如果有中式英语、搭配错误或时态不一致，改成更自然的表达再输出。\n"
+        "翻译后自查一遍：如果有中式英语、搭配错误或时态不一致，改成更自然的表达再输出。"
+        "“有什么意义”不要逐字译成 what meaning is there，优先用 What's the point of...。\n"
         "2. 写 2-3 条“中文片段 → 英文对应”的对照，对照必须来自译文实际用词；"
         "只做词汇/短语对照，不要解释语法。\n"
         "3. verbs：按译文顺序列出句中实际出现的动词和助动词，照抄英文形式，例如 "
@@ -113,11 +114,15 @@ UI_NOISE = ("此电脑", "迅雷下载", "选择单个文件", "共享云内容"
             "显示设置", "声音设置", "通知和操作", "投影到此电脑", "远程桌面")
 # 复习窗/控制条自己也会被截进去，整块丢掉，别让按钮文字混进台词
 OCR_SKIP = {"上一句", "下一句", "显示答案", "隐藏答案", "随机", "记住了",
-            "取消掌握", "刷新", "复习", "词本", "资源", "预处理"}
+            "取消掌握", "刷新", "复习", "词本", "资源", "预处理",
+            "空格", "Shift"}
 # 商店/活跃度/背包/委托等菜单字，不是剧情台词；不拦会一直翻译，GPU 满载
 MENU_NOISE = ("DAILY ACTIVITY", "Shift /100", "今日活跃度", "消耗100毫升血清",
               "每周精英", "研发券", "补给包", "委托系统", "寒潮预警",
               "宿舍-", "采购商店", "领取奖励", "任务奖励", "背包", "仓库")
+# PP-OCRv4 对少数生僻字会稳定认错；只修高频、确定的词，不做全文改写
+OCR_FIXES = (("血肉的案白", "血肉的窠臼"), ("血肉的寞白", "血肉的窠臼"),
+             ("血肉的窠白", "血肉的窠臼"))
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
 DEFAULT_GLOSSARY = {
@@ -133,12 +138,24 @@ DEFAULT_GLOSSARY = {
 AUX_BE = {"am", "is", "are", "was", "were", "be", "been", "being"}
 AUX_HAVE = {"have", "has", "had", "having"}
 MODALS = {"will", "would", "shall", "should", "can", "could", "may", "might", "must"}
+CONTRACTIONS = {
+    "what's": ["what", "is"], "that's": ["that", "is"], "it's": ["it", "is"],
+    "he's": ["he", "is"], "she's": ["she", "is"], "there's": ["there", "is"],
+    "where's": ["where", "is"], "who's": ["who", "is"], "how's": ["how", "is"],
+    "i'm": ["i", "am"], "we're": ["we", "are"], "they're": ["they", "are"],
+    "you're": ["you", "are"], "isn't": ["is", "not"], "aren't": ["are", "not"],
+    "wasn't": ["was", "not"], "weren't": ["were", "not"], "don't": ["do", "not"],
+    "doesn't": ["does", "not"], "didn't": ["did", "not"], "can't": ["can", "not"],
+    "couldn't": ["could", "not"], "won't": ["will", "not"], "wouldn't": ["would", "not"],
+    "shouldn't": ["should", "not"], "haven't": ["have", "not"], "hasn't": ["has", "not"],
+    "hadn't": ["had", "not"], "let's": ["let", "us"],
+}
 
 VERBS = set("""
 be have do say go come make take give get see know think tell find become begin run hold keep stand
 understand lose meet pay send build break bring buy catch choose drive eat fall feel fight fly forget
 grow hear hit hurt lead let lie light mean put read ride rise sell set shoot show shut sing sit sleep
-speak spend spread steal strike swim teach throw wake wear win write withdraw creep draw flee
+speak spend spread steal strike strip swim teach throw wake wear win write withdraw creep draw flee
 evacuate advance retreat devour linger cross consume swallow protect survive destroy infect corrupt
 awaken escape rescue save defend attack pursue capture release arrive return leave stay wait hurry
 move reach enter open close lock fire kill die live breathe remember love fear hope believe trust
@@ -217,7 +234,10 @@ def _guess_base(w):
 def analyze_english(sentence, verb_words=None):
     """从英文句子中提取时态、语态、动词原形。纯规则，不调用模型。
     verb_words: 模型给出的句中动词/助动词（原样），用于避免把名词误判为动词。"""
-    tokens = re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)?", sentence or "")
+    raw_tokens = re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)?", sentence or "")
+    tokens = []
+    for t in raw_tokens:
+        tokens.extend(CONTRACTIONS.get(t.lower(), [t]))
     low = [t.lower() for t in tokens]
     n = len(tokens)
     if n == 0:
@@ -264,6 +284,18 @@ def analyze_english(sentence, verb_words=None):
         and not any(w in AUX_BE or w in AUX_HAVE or w in MODALS for w in low)
         and not any(w in SUBJ_PRON for w in low)
     )
+    PREPS = {"in", "with", "by", "on", "at", "from", "of", "over", "under",
+             "across", "through", "around", "beneath", "above", "below",
+             "into", "onto", "upon", "within", "beyond", "behind", "without",
+             "after", "before", "during", "among", "between", "for", "to"}
+    ADVERBS = {"barely", "almost", "only", "just", "still", "even", "not", "never",
+               "always", "often", "really", "simply", "quietly", "slowly", "softly"}
+
+    def _prev_form(idx):
+        for _it in reversed(items):
+            if _it[0] < idx:
+                return _it[3]
+        return ""
 
     items = []  # (index, surface, base, form)
     for i, w in enumerate(tokens):
@@ -284,6 +316,9 @@ def analyze_english(sentence, verb_words=None):
             prev = low[max(0, i - 4):i]
             if any(p in ("have", "has", "had", "be", "been", "is", "are", "was", "were") for p in prev):
                 form = "过去分词"
+            elif "with" in low[max(0, i - 5):i]:
+                # with + 名词 + 过去分词（with 复合结构），不是一般过去时
+                form = "过去分词"
             elif fragment_mode and form in ("过去式", "过去分词"):
                 form = "过去分词·作定语"
             items.append((i, w, base, form))
@@ -291,25 +326,54 @@ def analyze_english(sentence, verb_words=None):
             parsed = _guess_base(lw)
             if parsed:
                 base, form = parsed
+                if form == "现在分词":
+                    prev = low[i - 1] if i > 0 else ""
+                    prev2 = low[i - 2] if i > 1 else ""
+                    if prev in PREPS or (prev in ADVERBS and prev2 in ("and", "or")
+                                         and _prev_form(i) == "动名词"):
+                        # in retreating / without saying / and barely surviving：
+                        # 介词后面是动名词，不是进行时
+                        form = "动名词"
                 if form.startswith("过去式"):
-                    prev = low[max(0, i - 4):i]
+                    prev = low[max(0, i - 5):i]
                     if any(p in ("have", "has", "had", "be", "been", "is", "are", "was", "were") for p in prev):
                         form = "过去分词"
+                    elif "with" in prev:
+                        # with + 名词 + 过去分词（with 复合结构），不是一般过去时
+                        form = "过去分词"
+                    elif (all(p in ("even", "if", "once", "when", "though", "although",
+                                   "after", "before", "while", "unless", "since", "because", "as")
+                                   for p in low[:i])
+                          and i + 1 < n and low[i + 1] in PREPS):
+                        # Even (if) stripped of... / Driven by...：句首过去分词作状语
+                        form = "过去分词·作状语"
                     elif fragment_mode:
                         form = "过去分词·作定语"
                     else:
                         form = "过去式"
                 items.append((i, w, base, form))
             elif lw in VERBS:
-                items.append((i, w, lw, "原形"))
+                # to + 动词原形是不定式；情态动词后仍是原形
+                form = "不定式" if i > 0 and low[i - 1] == "to" else "原形"
+                items.append((i, w, lw, form))
             elif strict and _allowed(lw):
                 base, form = _naive(lw)
+                if form == "原形" and i > 0 and low[i - 1] == "to":
+                    form = "不定式"
                 if form in ("过去式", "过去分词"):
-                    prev = low[max(0, i - 4):i]
+                    prev = low[max(0, i - 5):i]
                     if any(p in ("have", "has", "had", "be", "been", "is", "are", "was", "were") for p in prev):
+                        form = "过去分词"
+                    elif "with" in prev:
                         form = "过去分词"
                     elif fragment_mode:
                         form = "过去分词·作定语"
+                elif form == "现在分词":
+                    prev = low[i - 1] if i > 0 else ""
+                    prev2 = low[i - 2] if i > 1 else ""
+                    if prev in PREPS or (prev in ADVERBS and prev2 in ("and", "or")
+                                         and _prev_form(i) == "动名词"):
+                        form = "动名词"
                 items.append((i, w, base, form))
 
     # 片段里模型常不列分词，补一层：-ed/-ing 且后面紧跟介词、前面不是限定词的，按分词定语收进来
@@ -337,6 +401,18 @@ def analyze_english(sentence, verb_words=None):
             items.append((i, w, base, form))
 
     imap = {it[0]: it for it in items}
+    # be 后面接现在/过去分词才算助动词；否则是系动词（如 there is / is the color）
+    for k, it in enumerate(items):
+        if it[2] != "be" or it[3] != "助动词":
+            continue
+        nxt = None
+        for j in range(it[0] + 1, min(it[0] + 5, n)):
+            if j in imap:
+                nxt = imap[j]
+                break
+        if not nxt or nxt[3] not in ("现在分词", "过去分词"):
+            items[k] = (it[0], it[1], "be", "系动词")
+    imap = {it[0]: it for it in items}
 
     def next_item(idx, pred, span=4):
         for j in range(idx + 1, min(idx + 1 + span, n)):
@@ -361,6 +437,9 @@ def analyze_english(sentence, verb_words=None):
     # 进行时
     for i, lw in enumerate(low):
         if lw in AUX_BE:
+            # there is / is there：be 是谓语，不是进行时助动词
+            if (i > 0 and low[i - 1] == "there") or (i + 1 < n and low[i + 1] == "there"):
+                continue
             j = next_item(i, lambda it: it[3] == "现在分词")
             if j is not None:
                 tenses.append("现在进行时（%s + 现在分词）" % lw if lw in ("am", "is", "are")
@@ -374,19 +453,23 @@ def analyze_english(sentence, verb_words=None):
     # 被动
     for i, lw in enumerate(low):
         if lw in AUX_BE:
+            if (i > 0 and low[i - 1] == "there") or (i + 1 < n and low[i + 1] == "there"):
+                continue
             if next_item(i, lambda it: it[3] == "过去分词") is not None:
                 voice = "被动"
                 break
     # be 的过去式 + 过去分词：一般过去时的被动
     for i, lw in enumerate(low):
         if lw in ("was", "were"):
+            if (i > 0 and low[i - 1] == "there") or (i + 1 < n and low[i + 1] == "there"):
+                continue
             if next_item(i, lambda it: it[3] == "过去分词") is not None:
                 tenses.append("一般过去时（was/were + 过去分词，被动）")
                 break
     # 一般过去时
     if any(it[3] == "过去式" for it in items):
         tenses.append("一般过去时（动词用过去式）")
-    has_finite = any(it[3] in ("原形", "第三人称单数", "过去式", "情态动词", "助动词") for it in items)
+    has_finite = any(it[3] in ("原形", "第三人称单数", "过去式", "情态动词", "助动词", "系动词") for it in items)
     if not tenses:
         tenses.append("一般现在时" if has_finite else "无明显谓语（句子片段）")
     tenses = list(dict.fromkeys(tenses))
@@ -398,8 +481,8 @@ def analyze_english(sentence, verb_words=None):
         if key in seen:
             continue
         seen.add(key)
-        if form == "原形":
-            shown.append("%s（原形）" % base)
+        if form in ("原形", "不定式"):
+            shown.append("%s（%s）" % (base, form))
         elif form == "情态动词":
             shown.append("%s（情态动词）" % base)
         elif form == "助动词":
@@ -474,8 +557,11 @@ def norm_key(text):
 def clean_ocr_text(text):
     """只收拾 OCR 的重复虚词/标点，不改正常叠词（人人、天天、看看）。"""
     text = (text or "").strip()
+    for old, new in OCR_FIXES:
+        text = text.replace(old, new)
     text = re.sub(r"([是的了在和不就都也又很还只我你他她它这那哪谁])\1+", r"\1", text)
     text = re.sub(r"([，。！？；：、])\1+", r"\1", text)
+    text = re.sub(r"(?:空格|Shift|空格Shift)+$", "", text).strip()
     return text
 
 
@@ -2010,7 +2096,8 @@ class App:
             out["notes"] = list(item.get("notes") or [])
             out["verbs"] = list(item.get("verbs") or [])
             out["terms"] = list(item.get("terms") or [])
-            out["analysis"] = dict(item.get("analysis") or {})
+            # 语法规则会更新，旧缓存里的分析可能是错的；每次命中都用当前规则重算
+            out["analysis"] = analyze_english(out.get("en", ""), out.get("verbs"))
             out["_cached"] = True
             out["_logged"] = bool(item.get("logged"))
         if not out["analysis"]:

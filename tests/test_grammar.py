@@ -59,6 +59,39 @@ class GrammarTests(unittest.TestCase):
         self.assertIn("一般过去时", r["tense"])
         self.assertIn("apologize → apologized", "；".join(r["verbs"]))
 
+    def test_with_complex_and_gerund_after_preposition(self):
+        r = analyze_english(
+            "With the world already turned into this, what kind of meaning "
+            "is there in retreating into a shell and barely surviving?",
+            ["turned", "is", "retreating", "surviving"],
+        )
+        self.assertEqual(r["tense"], "一般现在时")
+        joined = "；".join(r["verbs"])
+        self.assertIn("turn → turned（过去分词）", joined)
+        self.assertIn("be → is（系动词）", joined)
+        self.assertIn("retreat → retreating（动名词）", joined)
+        self.assertIn("survive → surviving（动名词）", joined)
+
+    def test_initial_participle_and_contraction(self):
+        r = analyze_english(
+            "Even stripped of its fleshly confines, the spirit is unwilling "
+            "to journey to the beyond.",
+            ["stripped", "is", "journey"],
+        )
+        self.assertEqual(r["tense"], "一般现在时")
+        joined = "；".join(r["verbs"])
+        self.assertIn("strip → stripped（过去分词·作状语）", joined)
+        self.assertIn("be → is（系动词）", joined)
+        self.assertIn("journey（不定式）", joined)
+
+        r2 = analyze_english(
+            "With the world already turned into this, what's the point of "
+            "sealing oneself away and barely surviving?",
+            ["turned", "is", "sealing", "surviving"],
+        )
+        self.assertEqual(r2["tense"], "一般现在时")
+        self.assertIn("seal → sealing（动名词）", "；".join(r2["verbs"]))
+
 
 if __name__ == "__main__":
     unittest.main()
