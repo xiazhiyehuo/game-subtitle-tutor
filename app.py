@@ -88,7 +88,8 @@ def system_prompt(glossary):
         "口号优先简洁自然，例如“趋近完美之人”可译 approach perfection，不必硬译成 perfect person。"
         "中文“动词+宾语+的+名词”要先判断修饰关系：例如“追着抓走希瓦的构造体”"
         "是“追着那个抓走希瓦的构造体”，不是“追着并抓走希瓦的构造体”。"
-        "“观察身后的情况”不要逐字译成 check the situation behind，优先用 check what was behind / see what was happening behind。\n"
+        "“观察身后的情况”不要逐字译成 check the situation behind，优先用 check what was behind / see what was happening behind。"
+        "“抓走”译成 take away / carry off / abduct，不要只译成 take。\n"
         "“有什么意义”不要逐字译成 what meaning is there，优先用 What's the point of...。\n"
         "2. 写 2-3 条“中文片段 → 英文对应”的对照，对照必须来自译文实际用词；"
         "只做词汇/短语对照，不要解释语法。\n"
@@ -129,7 +130,7 @@ MENU_NOISE = ("DAILY ACTIVITY", "Shift /100", "今日活跃度", "消耗100毫�
               "宿舍-", "采购商店", "领取奖励", "任务奖励", "背包", "仓库")
 # PP-OCRv4 对少数生僻字会稳定认错；只修高频、确定的词，不做全文改写
 OCR_FIXES = (("血肉的案白", "血肉的窠臼"), ("血肉的寞白", "血肉的窠臼"),
-             ("血肉的窠白", "血肉的窠臼"))
+             ("血肉的窠白", "血肉的窠臼"), ("八哭", "八咫"))
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
 DEFAULT_GLOSSARY = {
@@ -825,6 +826,10 @@ class Translator:
         if CJK_RE.search(en):
             en = en.replace("天地", " world").replace("之人", " people")
             en = re.sub(r"\s+", " ", en).strip()
+            data["en"] = en
+        if "构造体" in (text or ""):
+            en = re.sub(r"\bconstruct(s?)\b", lambda m: "Construct" + m.group(1),
+                        data.get("en") or "", flags=re.I)
             data["en"] = en
         # 引号里的校训/口号，模型常不把其中的动词算进 verbs；补上常见动词
         quoted = " ".join(re.findall(r"['\"]([^'\"]{1,160})['\"]", data.get("en") or ""))
