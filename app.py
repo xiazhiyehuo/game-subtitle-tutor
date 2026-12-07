@@ -114,6 +114,10 @@ UI_NOISE = ("此电脑", "迅雷下载", "选择单个文件", "共享云内容"
 # 复习窗/控制条自己也会被截进去，整块丢掉，别让按钮文字混进台词
 OCR_SKIP = {"上一句", "下一句", "显示答案", "隐藏答案", "随机", "记住了",
             "取消掌握", "刷新", "复习", "词本", "资源", "预处理"}
+# 商店/活跃度/背包/委托等菜单字，不是剧情台词；不拦会一直翻译，GPU 满载
+MENU_NOISE = ("DAILY ACTIVITY", "Shift /100", "今日活跃度", "消耗100毫升血清",
+              "每周精英", "研发券", "补给包", "委托系统", "寒潮预警",
+              "宿舍-", "采购商店", "领取奖励", "任务奖励", "背包", "仓库")
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
 DEFAULT_GLOSSARY = {
@@ -675,7 +679,7 @@ class Translator:
             "keep_alive": "30m",
             "options": {"temperature": 0.1, "num_predict": 260},
         }
-        r = requests.post(base + "/api/chat", json=payload, timeout=120)
+        r = requests.post(base + "/api/chat", json=payload, timeout=60)
         r.raise_for_status()
         content = (r.json().get("message") or {}).get("content") or ""
         return parse_json_reply(content)
@@ -1967,6 +1971,22 @@ class App:
                 time.sleep(interval)
 
     @staticmethod
+    def is_menu_text(text):
+        if any(b in text for b in MENU_NOISE):
+            return True
+        cjk = len(CJK_RE.findall(text))
+        latin = len(re.findall(r"[A-Za-z]", text))
+        digits = len(re.findall(r"\d", text))
+        # 菜单常见“少量汉字 + 大量英文/数字/斜杠”
+        if latin >= 3 and cjk <= 12:
+            return True
+        if digits >= 3 and cjk <= 12:
+            return True
+        if "/" in text and digits:
+            return True
+        return False
+
+    @staticmethod
     def is_dialogue(text):
         if not text:
             return False
@@ -1977,6 +1997,8 @@ class App:
         if any(b in text for b in BAD_SUB) and len(text) < 40:
             return False
         if any(b in text for b in UI_NOISE):
+            return False
+        if App.is_menu_text(text):
             return False
         return not BLACKLIST.match(text.strip())
 
