@@ -91,6 +91,8 @@ def load_cet6():
 
 
 CET6_WORDS = load_cet6()
+# 游戏里的专名/术语，虽然词表里有同形词，但不是六级要考的词义
+CET6_SKIP = {"construct", "corrupted", "commandant", "ascendant", "punishing", "forsaken"}
 
 
 def _lemma_candidates(word):
@@ -132,6 +134,8 @@ def find_cet6_words(text, limit=5):
     seen = set()
     for token in re.findall(r"[A-Za-z]+(?:['’][A-Za-z]+)?", text or ""):
         for cand in _lemma_candidates(token):
+            if cand in CET6_SKIP:
+                continue
             item = CET6_WORDS.get(cand)
             if not item:
                 continue
