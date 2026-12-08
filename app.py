@@ -3332,8 +3332,12 @@ class App:
             # 含已知错译的旧条目直接作废，重新翻译时才能用上新术语表
             if any(wrong in (item.get("en") or "") for wrong in EN_CORRECTIONS):
                 return None
+            raw_en = item.get("en") or ""
+            # 原文里还夹着汉字，说明旧译文没翻干净；不要靠 EN_FIXES 遮过去，直接重译
+            if CJK_RE.search(raw_en):
+                return None
             out = dict(item)
-            out["en"] = clean_english(out.get("en", ""))
+            out["en"] = clean_english(raw_en)
             raw_notes = item.get("notes") or []
             out["notes"] = clean_notes(raw_notes)
             # 旧缓存里如果还有箭头、重复短语或汉字，直接作废，让上层重新翻译

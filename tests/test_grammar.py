@@ -98,6 +98,22 @@ class GrammarTests(unittest.TestCase):
         d.cache_lock = threading.Lock()
         self.assertIsNone(App.cache_get(d, "k"))
 
+    def test_cache_invalidates_chinese_in_english(self):
+        class Dummy:
+            pass
+
+        d = Dummy()
+        d.cache = {
+            "k": {
+                "src": "由于誓焰机体能够代谢帕弥什病毒",
+                "en": "Due to the Alpha机体 being able to metabolize the Punishing Virus.",
+                "notes": [],
+                "verbs": [],
+            }
+        }
+        d.cache_lock = threading.Lock()
+        self.assertIsNone(App.cache_get(d, "k"))
+
     def test_correct_names_and_plural_term(self):
         en = clean_english(
             "Even as Hachiman stepped in, multiple thought beacon were connected."
