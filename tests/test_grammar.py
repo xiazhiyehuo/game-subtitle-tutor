@@ -5,7 +5,7 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from app import analyze_english  # noqa: E402
+from app import analyze_english, clean_english, clean_notes  # noqa: E402
 
 
 class GrammarTests(unittest.TestCase):
@@ -41,6 +41,23 @@ class GrammarTests(unittest.TestCase):
         r = analyze_english("The door opened at midnight.", ["opened"])
         self.assertIn("一般过去时", r["tense"])
         self.assertIn("open → opened（过去式）", "；".join(r["verbs"]))
+
+    def test_clean_known_cjk_terms(self):
+        en = clean_english(
+            "This is the truth behind the集体昏迷事件 at Imperial Garden Academy."
+        )
+        self.assertEqual(
+            en,
+            "This is the truth behind the mass fainting incident at Imperial Garden Academy.",
+        )
+        self.assertNotIn("昏迷", en)
+
+    def test_clean_note_right_side(self):
+        notes = clean_notes(["集体昏迷事件 → the集体昏迷事件", "御园学院 → Imperial Garden Academy"])
+        self.assertEqual(
+            notes[0], "集体昏迷事件 → the mass fainting incident"
+        )
+        self.assertEqual(notes[1], "御园学院 → Imperial Garden Academy")
 
     def test_past_perfect(self):
         r = analyze_english(

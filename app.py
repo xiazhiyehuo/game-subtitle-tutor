@@ -303,7 +303,46 @@ DEFAULT_GLOSSARY = {
     "避难所": "Shelter",
     "八咫": "Yata",
     "希瓦": "Shiva",
+    "御园学院": "Imperial Garden Academy",
+    "集体昏迷事件": "mass fainting incident",
+    "集体昏迷": "mass fainting",
 }
+
+# 这几个剧情词模型偶尔会原样留在英文里，做确定性替换，避免“the集体昏迷事件”
+EN_FIXES = {
+    "御园学院": "Imperial Garden Academy",
+    "集体昏迷事件": "mass fainting incident",
+    "集体昏迷": "mass fainting",
+}
+
+
+def clean_english(en):
+    """把模型偶尔留在英文里的已知剧情词换掉；未知汉字仍交给可疑标记。"""
+    en = en or ""
+    for cn, en_term in EN_FIXES.items():
+        if cn in en:
+            en = re.sub(
+                re.escape(cn),
+                lambda m, term=en_term: (
+                    (" " if m.string[:m.start()][-1:].isalnum() else "") + term
+                ),
+                en,
+            )
+    if CJK_RE.search(en):
+        en = en.replace("天地", " world").replace("之人", " people")
+    return re.sub(r"\s+", " ", en).strip()
+
+
+def clean_notes(notes):
+    """对照条的右半边也必须是英文；旧缓存里的残留在这里一起清掉。"""
+    out = []
+    for note in notes or []:
+        if isinstance(note, str) and "→" in note:
+            cn, en = note.split("→", 1)
+            out.append(f"{cn.strip()} → {clean_english(en)}")
+        else:
+            out.append(note)
+    return out
 
 
 # ---------------- 英文语法小工具（规则版，不依赖大模型） ----------------
@@ -1168,11 +1207,11 @@ class Translator:
             except Exception:
                 pass
         # 兜底：模型仍把最常见的中文实词留在句子里时，直接换成英文
-        en = data.get("en") or ""
-        if CJK_RE.search(en):
-            en = en.replace("天地", " world").replace("之人", " people")
-            en = re.sub(r"\s+", " ", en).strip()
-            data["en"] = en
+        en = clean_english(data.get("en") or "")
+        if en.startswith("'") and not en.endswith("'"):
+            en += "'"
+        data["en"] = en
+        data["notes"] = clean_notes(data.get("notes"))
         if "构造体" in (text or ""):
             en = re.sub(r"\bconstruct(s?)\b", lambda m: "Construct" + m.group(1),
                         data.get("en") or "", flags=re.I)
@@ -3133,7 +3172,8 @@ class App:
             if not item or not item.get("en"):
                 return None
             out = dict(item)
-            out["notes"] = list(item.get("notes") or [])
+            out["en"] = clean_english(out.get("en", ""))
+            out["notes"] = clean_notes(item.get("notes") or [])
             out["verbs"] = list(item.get("verbs") or [])
             out["terms"] = list(item.get("terms") or [])
             # 语法规则会更新，旧缓存里的分析可能是错的；每次命中都用当前规则重算
