@@ -110,6 +110,13 @@ class GrammarTests(unittest.TestCase):
             "Masao Osako moved heavy objects.",
         )
 
+    def test_clean_frame_term(self):
+        en = clean_english(
+            "Due to the誓焰机体 being able to metabolize the Punishing Virus."
+        )
+        self.assertIn("Pyroath frame", en)
+        self.assertNotIn("机体", en)
+
     def test_repair_cjk_run_with_fragment_translation(self):
         t = Translator.__new__(Translator)
         t._chat = lambda *args, **kwargs: "take life."
