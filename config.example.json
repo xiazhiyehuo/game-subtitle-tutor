@@ -1,6 +1,13 @@
 {
   "region": null,
   "model": "qwen2.5:7b-instruct",
+  "fallback_model": "qwen2.5vl:3b",
+  "translator_model": "",
+  "analysis_model": "",
+  "split_translate": false,
+  "translation_engine": "",
+  "num_ctx": 2048,
+  "request_timeout": 180,
   "ollama": "http://127.0.0.1:11434",
   "font_size": 17,
   "note_size": 12,

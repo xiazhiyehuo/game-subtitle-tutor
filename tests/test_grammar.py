@@ -11,6 +11,7 @@ from app import (  # noqa: E402
     clean_english,
     clean_notes,
     has_broken_english,
+    word_pos,
     App,
     Translator,
 )
@@ -49,6 +50,40 @@ class GrammarTests(unittest.TestCase):
         r = analyze_english("The door opened at midnight.", ["opened"])
         self.assertIn("一般过去时", r["tense"])
         self.assertIn("open → opened（过去式）", "；".join(r["verbs"]))
+
+    def test_split_terms_prefer_longest(self):
+        tr = Translator({})
+        terms = dict(tr._present_terms("进入重灾区后，誓焰机体代谢帕弥什病毒。"))
+        self.assertEqual(terms.get("誓焰机体"), "Pyroath frame")
+        self.assertNotIn("机体", terms)
+        self.assertNotIn("帕弥什", terms)
+        lines = tr._glossary_lines("誓焰机体")
+        self.assertIn("誓焰机体翻译成 Pyroath frame", lines)
+
+    def test_filter_note_drops_full_sentence(self):
+        note = (
+            "这是一整句非常长的中文原句用来测试过滤规则到底会不会把它当成短语对照"
+            " → This is a whole long English sentence that should not be kept as a note"
+        )
+        self.assertIsNone(Translator._filter_note(note))
+        self.assertEqual(
+            Translator._filter_note("露西亚 → Lucia"), "露西亚 → Lucia"
+        )
+
+    def test_split_translate_uses_translator_model(self):
+        tr = Translator({"translator_model": "hy-mt2:7b", "analysis_model": ""})
+        seen = {}
+
+        def fake_chat(messages, **kwargs):
+            seen.update(kwargs)
+            return "Lucia waved her long blade."
+
+        tr._chat = fake_chat
+        tr._split_notes = lambda text, en: {"notes": [], "terms": []}
+        data = tr.translate_split("露西亚挥舞长刃。")
+        self.assertEqual(seen.get("model"), "hy-mt2:7b")
+        self.assertFalse(seen.get("json_mode", True))
+        self.assertEqual(data["en"], "Lucia waved her long blade.")
 
     def test_clean_known_cjk_terms(self):
         en = clean_english(
@@ -256,6 +291,51 @@ class GrammarTests(unittest.TestCase):
         )
         self.assertEqual(r2["tense"], "一般现在时")
         self.assertIn("seal → sealing（动名词）", "；".join(r2["verbs"]))
+
+    def test_third_person_color_and_noun_lead(self):
+        r = analyze_english("The dawn's gentle haze colors the clouds in the sky.")
+        self.assertEqual(r["tense"], "一般现在时")
+        self.assertIn("color → colors（第三人称单数）", "；".join(r["verbs"]))
+
+        r2 = analyze_english(
+            "Lucia took the lead, with Lee and Liv following to protect the Commandant."
+        )
+        joined = "；".join(r2["verbs"])
+        self.assertIn("take → took（过去式）", joined)
+        self.assertNotIn("lead", joined)
+
+    def test_empty_verb_hint_falls_back_to_rules(self):
+        r = analyze_english(
+            "Lucia took the lead, with Lee and Liv following to protect the Commandant.",
+            None,
+        )
+        self.assertEqual(r["tense"], "一般过去时（动词用过去式）")
+        self.assertIn("take → took（过去式）", "；".join(r["verbs"]))
+
+    def test_was_copula_is_past(self):
+        r = analyze_english("This impact was both sudden and abnormal.")
+        self.assertIn("一般过去时", r["tense"])
+        self.assertIn("be → was（系动词）", "；".join(r["verbs"]))
+
+    def test_word_pos_from_meaning(self):
+        self.assertEqual(word_pos("放弃 (vt.)"), "v.")
+        self.assertEqual(word_pos("异常的 (adj.)"), "adj.")
+        self.assertEqual(word_pos("流产 (n.)"), "n.")
+        self.assertEqual(word_pos("vt. 放弃；n. 放任"), "v./n.")
+        self.assertEqual(word_pos("n. 州；a. 国家的"), "n./adj.")
+        self.assertEqual(word_pos("没有词性"), "")
+
+    def test_filter_note_drops_long_duplicated_phrase(self):
+        note = ("手中那柄单分子振动刃「断虹」 → in his hand the single-molecule "
+                "vibration blade in his hand the Broken Rainbow")
+        self.assertIsNone(Translator._filter_note(note))
+
+
+        r = analyze_english("The dawn light gently painted the clouds on the horizon.")
+        self.assertEqual(r["tense"], "一般过去时（动词用过去式）")
+        joined = "；".join(r["verbs"])
+        self.assertIn("paint → painted（过去式）", joined)
+        self.assertNotIn("light", joined)
 
 
 if __name__ == "__main__":

@@ -48,6 +48,12 @@ DEFAULT_CFG = {
     "region": None,
     "model": "qwen2.5:7b-instruct",
     "fallback_model": "qwen2.5vl:3b",
+    "translator_model": "",
+    "analysis_model": "",
+    "split_translate": False,
+    "translation_engine": "",
+    "num_ctx": 2048,
+    "request_timeout": 180,
     "ollama": "http://127.0.0.1:11434",
     "font_size": 17,
     "note_size": 12,
@@ -200,6 +206,38 @@ def _lemma_candidates(word):
     return [x for x in out if x and not (x in seen or seen.add(x))]
 
 
+def word_pos(meaning):
+    """从词义里取词性：兼容词尾 (vt.) 和词首 n./vt./a. 两种格式。"""
+    text = meaning or ""
+    pmap = {
+        "n": "n.", "v": "v.", "vt": "v.", "vi": "v.", "adj": "adj.", "a": "adj.",
+        "adv": "adv.", "ad": "adv.", "prep": "prep.", "conj": "conj.",
+        "pron": "pron.", "num": "num.", "art": "art.", "aux": "aux.",
+        "int": "int.", "abbr": "abbr.",
+    }
+
+    def one(tok):
+        return pmap.get(tok.lower().strip("."), "")
+
+    m = re.search(r"\(([a-zA-Z.]+)\)\s*$", text)
+    if m:
+        got = one(m.group(1))
+        if got:
+            return got
+    found = []
+    for tok in re.findall(r"(?:^|[；;]\s*)([a-zA-Z]{1,5})\.\s", text):
+        got = one(tok)
+        if got and got not in found:
+            found.append(got)
+    if not found:
+        m = re.match(r"\s*([a-zA-Z]{1,5})\.\s", text)
+        if m:
+            got = one(m.group(1))
+            if got:
+                found.append(got)
+    return "/".join(found[:3])
+
+
 def find_cet6_words(text, limit=5):
     """从英文译文里挑出六级词；只做词形还原匹配，不调用模型。"""
     found = []
@@ -219,6 +257,7 @@ def find_cet6_words(text, limit=5):
                 "word": item.get("word", cand),
                 "phonetic": item.get("phonetic", ""),
                 "meaning": item.get("meaning", ""),
+                "pos": word_pos(item.get("meaning", "")),
             })
             break
         if len(found) >= limit:
@@ -312,6 +351,7 @@ DEFAULT_GLOSSARY = {
     "大迫组": "Osako Group",
     "幸平": "Kohei",
     "誓焰": "Pyroath",
+    "誓焰机体": "Pyroath frame",
     "机体": "frame",
     "思维信标": "thought beacon",
     "意识海": "consciousness sea",
@@ -320,6 +360,7 @@ DEFAULT_GLOSSARY = {
     "御园学院": "Imperial Garden Academy",
     "集体昏迷事件": "mass fainting incident",
     "集体昏迷": "mass fainting",
+    "重灾区": "heavily infected zone",
 }
 
 # 这几个剧情词模型偶尔会原样留在英文里，做确定性替换，避免“the集体昏迷事件”
@@ -332,6 +373,7 @@ EN_FIXES = {
     "大迫组": "Osako Group",
     "幸平": "Kohei",
     "誓焰": "Pyroath",
+    "誓焰机体": "Pyroath frame",
     "机体": "frame",
     "思维信标": "thought beacon",
     "意识海": "consciousness sea",
@@ -453,6 +495,7 @@ pull drag beat shake spin roll slide slip bend twist grab seize grasp point wave
 scream shout whisper sigh inhale exhale perish wound heal cure invade occupy free bind tie cut tear
 burn freeze melt flow pour fill empty float
 spill drench scatter echo shine glow fade tremble shatter collapse crumble rot decay
+color paint render illuminate
 """.split())
 
 IRREG = {
@@ -638,7 +681,8 @@ def analyze_english(sentence, verb_words=None):
              "into", "onto", "upon", "within", "beyond", "behind", "without",
              "after", "before", "during", "among", "between", "for", "to"}
     ADVERBS = {"barely", "almost", "only", "just", "still", "even", "not", "never",
-               "always", "often", "really", "simply", "quietly", "slowly", "softly"}
+               "always", "often", "really", "simply", "quietly", "slowly", "softly",
+               "gently", "heavily", "warmly", "brightly"}
 
     def _prev_form(idx):
         for _it in reversed(items):
@@ -670,6 +714,15 @@ def analyze_english(sentence, verb_words=None):
         elif lw in IRREG_REV:
             base, form = IRREG_REV[lw]
             prev = low[max(0, i - 4):i]
+            if lw == "lead" and i > 0 and low[i - 1] == "the" and (
+                    i + 1 >= n or low[i + 1] in PREPS or low[i + 1] in
+                    ("and", "or", "with", "while", "as", "to", "of")):
+                # took the lead / the lead of...：这里是名词，不是动词
+                continue
+            if lw == "light" and i + 1 < n and (
+                    low[i + 1] in ADVERBS or _guess_base(low[i + 1])):
+                # the dawn light gently painted...：light 是名词
+                continue
             if any(p in ("have", "has", "had", "be", "been", "is", "are", "was", "were") for p in prev):
                 form = "过去分词"
             elif "with" in low[max(0, i - 3):i]:
@@ -692,6 +745,12 @@ def analyze_english(sentence, verb_words=None):
                         form = "动名词"
                 if form.startswith("过去式"):
                     prev = low[max(0, i - 5):i]
+                    if (lw.endswith("ed") and i + 1 < n and i > 0
+                            and low[i + 1] in ("zone", "area", "region", "people",
+                                               "civilians", "population")
+                            and low[i - 1].endswith("ly")):
+                        # heavily infected zone：-ed 是形容词，不是谓语
+                        continue
                     if any(p in ("have", "has", "had", "be", "been", "is", "are", "was", "were") for p in prev):
                         form = "过去分词"
                     elif _with_complex(i):
@@ -709,6 +768,13 @@ def analyze_english(sentence, verb_words=None):
                         form = "过去式"
                 items.append((i, w, base, form))
             elif lw in VERBS:
+                if lw == "lead" and i > 0 and low[i - 1] == "the" and (
+                        i + 1 >= n or low[i + 1] in PREPS or low[i + 1] in
+                        ("and", "or", "with", "while", "as", "to", "of")):
+                    continue
+                if lw == "light" and i + 1 < n and (
+                        low[i + 1] in ADVERBS or _guess_base(low[i + 1])):
+                    continue
                 # to + 动词原形是不定式；情态动词后仍是原形
                 form = "不定式" if i > 0 and low[i - 1] == "to" else "原形"
                 items.append((i, w, lw, form))
@@ -822,6 +888,10 @@ def analyze_english(sentence, verb_words=None):
             if next_item(i, lambda it: it[3] == "过去分词") is not None:
                 tenses.append("一般过去时（was/were + 过去分词，被动）")
                 break
+    # be 的过去式作系动词（was/were + 表语）也是过去时
+    if any(it[2] == "be" and it[3] == "系动词" and it[1].lower() in ("was", "were")
+           for it in items):
+        tenses.append("一般过去时（was/were + 表语）")
     # 一般过去时
     if any(it[3] == "过去式" for it in items):
         tenses.append("一般过去时（动词用过去式）")
@@ -1211,11 +1281,16 @@ class Translator:
             "messages": messages,
             "stream": False,
             "keep_alive": "30m",
-            "options": {"temperature": temperature, "num_predict": num_predict},
+            "options": {
+                "temperature": temperature,
+                "num_predict": num_predict,
+                "num_ctx": int(self.cfg.get("num_ctx", 4096)),
+            },
         }
         if json_mode:
             payload["format"] = "json"
-        r = requests.post(base + "/api/chat", json=payload, timeout=60)
+        r = requests.post(base + "/api/chat", json=payload,
+                          timeout=float(self.cfg.get("request_timeout", 180)))
         r.raise_for_status()
         return (r.json().get("message") or {}).get("content") or ""
 
@@ -1229,10 +1304,182 @@ class Translator:
         )
         return parse_json_reply(content)
 
+    def _present_terms(self, text):
+        present = []
+        for cn, en in self.glossary.items():
+            pos = (text or "").find(cn)
+            if pos >= 0:
+                # 同一位置时先给长词，避免“机体”抢在“誓焰机体”前面
+                present.append((pos, -len(cn), cn, en))
+        present.sort()
+        picked = []
+        for pos, _, cn, en in present:
+            # “帕弥什病毒”出现时不再重复给“帕弥什”
+            if any(cn in longer for _, _, longer, _ in picked):
+                continue
+            picked.append((pos, -len(cn), cn, en))
+        return [(cn, en) for _, _, cn, en in picked]
+
+    def _glossary_lines(self, text):
+        """只把原句里实际出现的术语塞给翻译模型，避免术语表太长干扰输出。"""
+        return [f"{cn}翻译成 {en}" for cn, en in self._present_terms(text)]
+
+    @staticmethod
+    def _filter_note(note):
+        if not isinstance(note, str) or "→" not in note:
+            return None
+        left, right = [x.strip() for x in note.split("→", 1)]
+        if not left or not right:
+            return None
+        if CJK_RE.search(right) or left == right:
+            return None
+        # 小模型偶尔把整句中文和整句英文当“对照”，这种不要
+        if len(left) > 17 or len(right.split()) > 10:
+            return None
+        return f"{left} → {right}"
+
+    def _split_notes(self, text, en):
+        """小模型只做词汇/短语对照，不负责语法；语法仍由 analyze_english 规则算。"""
+        notes = []
+        terms = []
+        seen_notes = set()
+        seen_terms = set()
+
+        def add_note(note):
+            fixed = self._filter_note(note)
+            if not fixed:
+                return
+            key = fixed.lower()
+            if key not in seen_notes:
+                seen_notes.add(key)
+                notes.append(fixed)
+
+        def add_term(cn, term_en):
+            cn = (cn or "").strip()
+            term_en = (term_en or "").strip()
+            if not cn or not term_en or cn not in self.glossary:
+                return
+            if term_en.lower() != self.glossary[cn].lower():
+                return
+            key = (cn, term_en.lower())
+            if key not in seen_terms:
+                seen_terms.add(key)
+                terms.append({"cn": cn, "en": term_en})
+
+        # 术语由词表确定，保证专名一定正确；短语对照优先用模型输出。
+        present = self._present_terms(text)
+        for cn, term_en in present:
+            add_term(cn, term_en)
+
+        model = self.cfg.get("analysis_model")
+        if model:
+            system = (
+                "你是英语学习助手。给定中文原句和英文译文，输出 JSON。"
+                "notes 是 2-3 条词汇/短语对照，格式严格为「中文片段 → 英文对应」，"
+                "中文片段必须是原句中的一小段，英文对应必须是译文中的一小段；"
+                "严禁把整句中文或整句英文抄进 notes。terms 只列游戏专名或固定术语，最多 4 条。"
+                "示例输入：中文原句：露西亚挥剑。英文译文：Lucia swung her sword. "
+                '示例输出：{"notes": ["露西亚 → Lucia", "挥剑 → swung her sword"], '
+                '"terms": ["露西亚=Lucia"]}。只输出 JSON，不要解释。'
+            )
+            try:
+                content = self._chat(
+                    [
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": f"中文原句：{text}\n英文译文：{en}"},
+                    ],
+                    json_mode=True,
+                    temperature=0.0,
+                    num_predict=220,
+                    model=model,
+                )
+                parsed = parse_json_reply(content)
+                for note in parsed.get("notes") or []:
+                    add_note(note)
+                for term in parsed.get("terms") or []:
+                    if isinstance(term, dict):
+                        add_term(term.get("cn", ""), term.get("en", ""))
+                    elif isinstance(term, str) and "=" in term:
+                        cn, term_en = term.split("=", 1)
+                        add_term(cn, term_en)
+            except Exception:
+                pass
+
+        # 模型没给够对照时，用术语表兜底
+        for cn, term_en in present:
+            add_note(f"{cn} → {term_en}")
+
+        return {"notes": notes[:3], "terms": terms[:6]}
+
+    def translate_split(self, text, context=None):
+        """专用翻译模型只出英文；小模型只出对照；语法由规则引擎负责。"""
+        model_text = re.sub(r"[“”「」『』]", "'", text or "")
+        # OCR 常把“八咫”只读成“八”；只在“八 + 说话/叹气”这类明确语境补全，
+        # 避免把“八秒”“八成”里的数字八当成角色名。
+        if "八咫" not in model_text:
+            model_text = re.sub(
+                r"八(?=叹了口气|叹了|说道|说|问道|问|答道|答|笑了笑|笑|看了看|看)",
+                "八咫",
+                model_text,
+            )
+        ctx = [c for c in (context or []) if c and c.strip()][-2:]
+        ctx = [re.sub(r"[“”「」『』]", "'", c) for c in ctx]
+
+        parts = []
+        glossary = self._glossary_lines(model_text)
+        if glossary:
+            parts.append("参考下面的翻译：\n" + "\n".join(glossary))
+        if ctx:
+            parts.append("【背景信息】\n" + "\n".join("- " + c for c in ctx))
+            parts.append(
+                "请结合背景信息将以下文本翻译成英语，注意只需要输出翻译后的结果，不要额外解释："
+            )
+        else:
+            parts.append(
+                "将以下文本翻译成英语，注意只需要输出翻译后的结果，不要额外解释："
+            )
+        prompt = "\n".join(parts) + "\n\n" + model_text
+
+        raw = self._chat(
+            [{"role": "user", "content": prompt}],
+            json_mode=False,
+            temperature=0.0,
+            num_predict=240,
+            model=self.cfg.get("translator_model"),
+        )
+        out = (raw or "").strip()
+        out = re.sub(r"^```[a-zA-Z]*\s*", "", out)
+        out = re.sub(r"\s*```$", "", out)
+        out = out.strip().strip('"').strip("'")
+        out = re.sub(r"^(英文|English|Translation|译文)\s*[:：]\s*", "", out, flags=re.I)
+        en = clean_english(out.strip())
+
+        if not en or CJK_RE.search(en):
+            forced = self._force_translate(text)
+            if forced:
+                en = clean_english(forced)
+
+        analysis = self._split_notes(text, en)
+        data = {
+            "en": en,
+            "notes": analysis["notes"],
+            "verbs": [],
+            "terms": analysis["terms"],
+        }
+        # 引号里的动词规则引擎不一定能识别，补一下常见动词
+        quoted = " ".join(re.findall(r"['\"]([^'\"]{1,160})['\"]", en))
+        have = set()
+        for word in re.findall(r"[A-Za-z]+", quoted):
+            lw = word.lower()
+            if lw in VERBS and lw not in have:
+                data["verbs"].append(word)
+                have.add(lw)
+        return data
+
     def generate_example(self, word, meaning, source="", sentence=""):
         system = (
-            "你是大学英语六级写作/阅读例句生成器。给定一个六级单词、中文释义和一句游戏原文，"
-            "写 1 个适合六级阅读或写作语境的英文例句：主题偏学术、社会、校园、科技或心理，"
+            "你是英语写作/阅读例句生成器。给定一个单词、中文释义和一句游戏原文，"
+            "写 1 个自然、适合阅读或写作语境的英文例句：主题偏学术、社会、校园、科技或心理，"
             "长度 15-25 个词，必须自然使用该单词或其常见变形；不要照抄游戏原句；"
             "不要出现中文。再给例句的中文翻译，以及一句不超过 40 字的用法说明"
             "（常见搭配、语域或易错点）。再给 2-3 个常见搭配，必须用对象数组，"
@@ -1362,6 +1609,8 @@ class Translator:
         return re.sub(r"\s+", " ", en).strip()
 
     def translate(self, text, context=None):
+        if self.cfg.get("split_translate") and self.cfg.get("translator_model"):
+            return self.translate_split(text, context)
         # 中文引号会让模型在 JSON 字符串里输出未转义的 "，直接把 JSON 截断；
         # 送给模型前统一换成单引号，显示仍用原文。
         model_text = re.sub(r"[“”「」『』]", "'", text or "")
@@ -1634,13 +1883,12 @@ class Overlay:
         if data.get("cet6"):
             parts = []
             for item in data["cet6"][:2]:
-                meaning = re.sub(r"\s+", " ", item.get("meaning", ""))
-                if len(meaning) > 46:
-                    meaning = meaning[:44] + "…"
+                pos = item.get("pos") or word_pos(item.get("meaning", ""))
                 parts.append(
-                    f"{item.get('word', '')} {item.get('phonetic', '')} {meaning}"
+                    f"{item.get('word', '')} {item.get('phonetic', '')} ({pos})"
+                    if pos else f"{item.get('word', '')} {item.get('phonetic', '')}"
                 )
-            lines.append("· 六级：" + "；".join(parts))
+            lines.append("· 词汇：" + "；".join(parts))
         if terms:
             lines.append("· 术语：" + "；".join(terms))
         self.lbl_src.configure(text=src)
@@ -1669,7 +1917,7 @@ class Overlay:
 
 
 class Cet6Window:
-    """当前这句里的六级词，以及按需生成的考试风格例句。"""
+    """当前这句里的词，以及按需生成的例句。"""
 
     def __init__(self, root, app, src, data):
         self.app = app
@@ -1680,7 +1928,7 @@ class Cet6Window:
         self.busy = False
 
         self.win = tk.Toplevel(root)
-        self.win.title("六级词汇与例句")
+        self.win.title("词汇与例句")
         self.win.configure(bg=BG)
         self.win.attributes("-topmost", True)
         vx, vy, vw, vh = virtual_screen()
@@ -1760,7 +2008,7 @@ class Cet6Window:
         self.text.insert("end", "英文\n", "title")
         self.text.insert("end", (self.data.get("en") or "") + "\n\n", "en")
         if not self.items:
-            self.text.insert("end", "这句没有命中六级词。\n")
+            self.text.insert("end", "这句没有可标注的词。\n")
         for i, item in enumerate(self.items, 1):
             word = item.get("word", "")
             self.text.insert(
@@ -1770,7 +2018,7 @@ class Cet6Window:
             )
             self.text.insert(
                 "end",
-                f"   六级释义：{item.get('meaning', '')}\n",
+                f"   释义：{item.get('meaning', '')}\n",
                 "meaning",
             )
             ex = self.examples.get(word)
@@ -1787,7 +2035,7 @@ class Cet6Window:
             self.text.insert("end", "\n")
         self.text.insert(
             "end",
-            "提示：例句由本地模型按六级阅读/写作语境生成，不是真题；"
+            "提示：例句由本地模型按阅读/写作语境生成，不是真题；"
             "生成后可以点「存例句」写进生词本。\n",
             "usage",
         )
@@ -1848,16 +2096,16 @@ class Cet6Window:
 
     def save(self):
         if not self.examples:
-            messagebox.showinfo("六级例句", "先点「生成例句」。", parent=self.win)
+            messagebox.showinfo("词汇例句", "先点「生成例句」。", parent=self.win)
             return
         try:
             os.makedirs(LOG_DIR, exist_ok=True)
             day = datetime.now().strftime("%Y-%m-%d")
-            path = os.path.join(LOG_DIR, f"CET6-{day}.md")
+            path = os.path.join(LOG_DIR, f"词汇-{day}.md")
             first = not os.path.exists(path)
             with open(path, "a", encoding="utf-8") as f:
                 if first:
-                    f.write(f"# 六级词汇与例句 {day}\n\n")
+                    f.write(f"# 词汇与例句 {day}\n\n")
                 for item in self.items:
                     word = item.get("word", "")
                     ex = self.examples.get(word)
@@ -1865,7 +2113,7 @@ class Cet6Window:
                         continue
                     f.write(f"## {datetime.now().strftime('%H:%M:%S')}  {word}\n")
                     f.write(f"- 音标：{item.get('phonetic', '')}\n")
-                    f.write(f"- 六级释义：{item.get('meaning', '')}\n")
+                    f.write(f"- 释义：{item.get('meaning', '')}\n")
                     f.write(f"- 游戏原句：{self.src}\n")
                     f.write(f"- 游戏译文：{self.data.get('en', '')}\n")
                     coll = format_collocations(ex.get("collocations"))
@@ -1876,7 +2124,7 @@ class Cet6Window:
                     f.write(f"- 用法：{ex.get('usage', '')}\n\n")
             self.status.configure(text=f"已写入 {path}")
         except Exception as e:
-            messagebox.showerror("六级例句", f"保存失败：{e}", parent=self.win)
+            messagebox.showerror("词汇例句", f"保存失败：{e}", parent=self.win)
 
     def copy(self):
         try:
@@ -1897,7 +2145,7 @@ class Cet6Window:
 
 
 class VocabWindow:
-    """完整 CET-4/CET-6 词库，只用于复习，不参与实时浮窗匹配。"""
+    """完整词库，只用于复习，不参与实时浮窗匹配。"""
 
     BG2 = "#0f141a"
     CARD = "#151d26"
@@ -1915,7 +2163,7 @@ class VocabWindow:
         self._search_job = None
 
         self.win = tk.Toplevel(root)
-        self.win.title("六级词库 · 复习模式")
+        self.win.title("词汇本 · 复习模式")
         self.win.configure(bg=self.BG2)
         self.win.geometry("1080x700")
         self.win.minsize(860, 520)
@@ -1924,11 +2172,11 @@ class VocabWindow:
 
         top = tk.Frame(self.win, bg=self.BG2)
         top.pack(fill="x", padx=16, pady=(12, 4))
-        tk.Label(top, text="六级词库", bg=self.BG2, fg=self.FG,
+        tk.Label(top, text="词汇本", bg=self.BG2, fg=self.FG,
                  font=("Microsoft YaHei UI", 16, "bold")).pack(side="left")
         tk.Label(
             top,
-            text="完整 CET-4/CET-6 · 只在这里复习，浮窗仍只显示 2345 个核心词",
+            text="完整词库 · 只在这里复习，浮窗只显示当前句词汇",
             bg=self.BG2, fg=self.MUTED, font=("Microsoft YaHei UI", 9),
         ).pack(side="left", padx=(12, 0))
         self.count_lbl = tk.Label(top, text="", bg=self.BG2, fg=self.MUTED,
@@ -1952,7 +2200,7 @@ class VocabWindow:
         tk.Label(bar, text="范围", bg=self.BG2, fg=self.MUTED,
                  font=("Microsoft YaHei UI", 10)).pack(side="left")
         self.level_var = tk.StringVar(value="全部")
-        lv = ttk.Combobox(bar, textvariable=self.level_var, values=("全部", "CET-4", "CET-6"),
+        lv = ttk.Combobox(bar, textvariable=self.level_var, values=("全部", "常用", "进阶"),
                           state="readonly", width=7, font=("Microsoft YaHei UI", 9))
         lv.pack(side="left", padx=(6, 10))
         lv.bind("<<ComboboxSelected>>", lambda e: self.refresh_list())
@@ -2056,9 +2304,9 @@ class VocabWindow:
         data = []
         for w in self.words.values():
             tags = w.get("tags") or []
-            if level == "CET-4" and "cet4" not in tags:
+            if level == "常用" and "cet4" not in tags:
                 continue
-            if level == "CET-6" and "cet6" not in tags:
+            if level == "进阶" and "cet6" not in tags:
                 continue
             if q and q not in w["word"].lower() and q not in w["meaning"].lower():
                 continue
@@ -2070,10 +2318,10 @@ class VocabWindow:
         total = len(data)
         self.matches = data[:500]
         self.list.delete(0, "end")
-        mark = {"CET-4/6": "四六", "CET-4": "四", "CET-6": "六"}
         for w in self.matches:
             meaning = re.sub(r"\s+", " ", w.get("meaning", ""))
-            self.list.insert("end", f"[{mark.get(w.get('level'), '?')}] {w['word']}  {meaning[:46]}")
+            pos = word_pos(w.get("meaning", "")) or "词"
+            self.list.insert("end", f"[{pos}] {w['word']}  {meaning[:46]}")
         if total > len(self.matches):
             self.count_lbl.configure(text=f"共 {total} 词 · 列表显示前 {len(self.matches)}")
         else:
@@ -2103,7 +2351,8 @@ class VocabWindow:
         if w.get("phonetic"):
             self.detail.insert("end", "  " + w["phonetic"], "phonetic")
         self.detail.insert("end", "\n")
-        meta = [w.get("level", "")]
+        pos = word_pos(w.get("meaning", ""))
+        meta = [f"词性 {pos}"] if pos else []
         if w.get("frq"):
             meta.append(f"词频 #{w['frq']}")
         if w.get("bnc"):
@@ -2135,7 +2384,7 @@ class VocabWindow:
             self.detail.insert(
                 "end",
                 "还没有搭配和例句。点下面的「生成搭配例句」，"
-                "本地模型会按六级语境生成，并缓存在 word_cards.json。\n",
+                "本地模型会按阅读/写作语境生成，并缓存在 word_cards.json。\n",
                 "muted",
             )
         else:
@@ -2220,16 +2469,16 @@ class VocabWindow:
         key = self.current["word"].lower()
         card = self.cards.get(key)
         if not card:
-            messagebox.showinfo("六级词库", "先点「生成搭配例句」。", parent=self.win)
+            messagebox.showinfo("词汇本", "先点「生成搭配例句」。", parent=self.win)
             return
         try:
             os.makedirs(LOG_DIR, exist_ok=True)
             day = datetime.now().strftime("%Y-%m-%d")
-            path = os.path.join(LOG_DIR, f"CET6-{day}.md")
+            path = os.path.join(LOG_DIR, f"词汇-{day}.md")
             first = not os.path.exists(path)
             with open(path, "a", encoding="utf-8") as f:
                 if first:
-                    f.write(f"# 六级词汇与例句 {day}\n\n")
+                    f.write(f"# 词汇与例句 {day}\n\n")
                 w = self.current
                 f.write(f"## {datetime.now().strftime('%H:%M:%S')}  {w['word']}\n")
                 f.write(f"- 音标：{w.get('phonetic', '')}\n")
@@ -2245,7 +2494,7 @@ class VocabWindow:
                 f.write(f"- 用法：{card.get('usage', '')}\n\n")
             self.status.configure(text=f"已写入 {path}")
         except Exception as e:
-            messagebox.showerror("六级词库", f"保存失败：{e}", parent=self.win)
+            messagebox.showerror("词汇本", f"保存失败：{e}", parent=self.win)
 
     def copy(self):
         try:
@@ -2316,7 +2565,7 @@ class Bar:
         mk("副屏", app.move_to_next_monitor)
         mk("预处理", app.open_preprocess)
         mk("复习", app.open_review)
-        mk("六级", app.open_cet6)
+        mk("词汇", app.open_cet6)
         mk("词本", app.open_log)
         mk("资源", app.open_resources)
         mk("×", app.quit)
@@ -2600,7 +2849,7 @@ class ReviewWindow:
         mk("随机", self.pick_random)
         self.mark_btn = mk("记住了", self.toggle_mastered)
         mk("刷新", self.refresh)
-        mk("六级词库", self.app.open_vocab)
+        mk("词汇本", self.app.open_vocab)
 
         self.win.bind("<space>", lambda e: self.on_space())
         self.win.bind("<Right>", lambda e: self.next(1))
@@ -3391,6 +3640,10 @@ class App:
             item = self.cache.get(key)
             if not item or not item.get("en"):
                 return None
+            # 换翻译模型后，旧模型的译文不再可信；只复用同一引擎写回的条目
+            engine = (getattr(self, "cfg", {}) or {}).get("translation_engine")
+            if engine and item.get("engine") != engine:
+                return None
             # 含已知错译的旧条目直接作废，重新翻译时才能用上新术语表
             if any(wrong in (item.get("en") or "") for wrong in EN_CORRECTIONS):
                 return None
@@ -3436,6 +3689,7 @@ class App:
             "verbs": list(data.get("verbs") or []),
             "terms": list(data.get("terms") or []),
             "analysis": dict(data.get("analysis") or {}),
+            "engine": (getattr(self, "cfg", {}) or {}).get("translation_engine", ""),
             "logged": False,
         }
         with self.cache_lock:
@@ -3520,7 +3774,7 @@ class App:
     def open_cet6(self):
         data = self.last_data
         if not data or not data.get("cet6"):
-            self.bar.set_status("这句没有六级词，已打开完整词库")
+            self.bar.set_status("这句没有可标注的词，已打开词本")
             self.open_vocab()
             return
         try:
@@ -3583,7 +3837,8 @@ class App:
             self.ui_q.put(("status", "翻译中…"))
             try:
                 data = self.translator.translate(text, context=self.recent_src[-2:])
-                data["analysis"] = analyze_english(data.get("en", ""), data.get("verbs"))
+                verbs_hint = data.get("verbs") or None
+                data["analysis"] = analyze_english(data.get("en", ""), verbs_hint)
                 data["flags"] = quality_flags(text, data)
                 data["cet6"] = find_cet6_words(data.get("en", ""))
                 if re.search(r"[。！？!?…][\"'”’」』]?$", text.strip()):
@@ -3650,9 +3905,10 @@ class App:
                 for n in (data.get("notes") or []):
                     f.write(f"- {n}\n")
                 for item in (data.get("cet6") or [])[:3]:
+                    pos = item.get("pos") or word_pos(item.get("meaning", ""))
                     f.write(
-                        f"- 六级：{item.get('word', '')} {item.get('phonetic', '')} "
-                        f"{item.get('meaning', '')}\n"
+                        f"- 词汇：{item.get('word', '')} {item.get('phonetic', '')}"
+                        f"{' (' + pos + ')' if pos else ''}\n"
                     )
                 for t in (data.get("terms") or []):
                     if isinstance(t, dict) and t.get("cn"):
