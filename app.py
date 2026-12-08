@@ -33,6 +33,7 @@ CACHE_PATH = os.path.join(BASE_DIR, "translation_cache.json")
 SCRIPT_PATH = os.path.join(BASE_DIR, "剧情原文.txt")
 CET6_PATH = os.path.join(BASE_DIR, "cet6_words.json")
 CET_FULL_PATH = os.path.join(BASE_DIR, "cet_words_full.json")
+VERB_E_PATH = os.path.join(BASE_DIR, "verb_e_bases.json")
 WORD_CARDS_PATH = os.path.join(BASE_DIR, "word_cards.json")
 CACHE_VERSION = 2
 
@@ -146,6 +147,23 @@ def save_word_cards(cards):
         os.replace(tmp, WORD_CARDS_PATH)
     except Exception:
         pass
+
+
+def load_verb_e_bases():
+    """以 e 结尾的常用动词原形，用来区分 liked→like 和 yawned→yawn。"""
+    if not os.path.exists(VERB_E_PATH):
+        return set()
+    try:
+        with open(VERB_E_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            return {str(x).lower() for x in data if str(x).strip()}
+    except Exception:
+        pass
+    return set()
+
+
+VERB_E_BASES = load_verb_e_bases()
 
 
 def _lemma_candidates(word):
@@ -419,28 +437,85 @@ def analyze_english(sentence, verb_words=None):
         if lw.endswith("ied") and len(lw) > 4:
             return lw[:-3] + "y", "过去式"
         if lw.endswith("ed") and len(lw) > 3:
-            if lw[:-2] in VERBS:
-                return lw[:-2], "过去式"
-            if lw[:-1].endswith("e"):
-                return lw[:-1], "过去式"
-            return lw[:-2], "过去式"
+            plain = lw[:-2]
+            with_e = lw[:-1]
+            if with_e in VERB_E_BASES or with_e in VERBS:
+                return with_e, "过去式"
+            return plain, "过去式"
         if lw.endswith("ing") and len(lw) > 4:
             return lw[:-3], "现在分词"
         if lw.endswith("s") and not lw.endswith("ss") and len(lw) > 2:
             return lw[:-1], "第三人称单数"
         return lw, "原形"
-    # 片段判断：整句以介词开头、没有助动词/情态动词、也没有主语代词，
-    # 多半是"介词短语 + 名词 + 分词"的旁白片段（如 atop the building drenched in cries）。
     FRAG_START = {"at", "in", "on", "under", "with", "without", "from", "through",
                   "across", "beneath", "above", "below", "inside", "outside", "after",
                   "before", "during", "among", "over", "to", "of", "by", "for", "into",
                   "onto", "upon", "within", "beyond", "behind"}
     SUBJ_PRON = {"i", "you", "he", "she", "it", "we", "they", "this", "that",
                  "these", "those", "there", "who", "which"}
+    DETS_FRAG = {"the", "a", "an", "this", "that", "these", "those", "my", "your",
+                 "his", "her", "its", "our", "their"}
+    PREP_HINT = {"in", "with", "by", "on", "at", "from", "of", "over", "under",
+                 "across", "through", "around", "beneath", "above", "below",
+                 "into", "onto", "upon", "within", "beyond", "behind", "without"}
+
+    def _segment_has_finite(clause):
+        if not clause:
+            return False
+        cl = [x.lower() for x in clause]
+        si = None
+        if cl[0] in SUBJ_PRON or clause[0][:1].isupper():
+            si = 0
+        elif cl[0] in DETS_FRAG and len(cl) > 1:
+            si = 1
+        if si is None:
+            return False
+        for j in range(si + 1, min(si + 5, len(cl))):
+            w = cl[j]
+            if w in PREP_HINT:
+                # 已经越过谓语进入介词短语，后面的名词/三单形式不算谓语
+                return False
+            if w in ("not", "never", "also", "only", "just", "still", "even"):
+                continue
+            if w == "to":
+                return False
+            parsed = IRREG_REV.get(w)
+            if parsed:
+                form = parsed[1]
+            else:
+                parsed = _guess_base(w)
+                if parsed:
+                    form = parsed[1]
+                elif strict and _allowed(w):
+                    form = _naive(w)[1]
+                else:
+                    continue
+            if not form.startswith(("过去式", "原形", "第三人称单数")):
+                continue
+            nxt = cl[j + 1] if j + 1 < len(cl) else ""
+            # the building drenched in cries：-ed 后接介词，仍是分词定语
+            if w.endswith("ed") and nxt in PREP_HINT:
+                continue
+            return True
+        return False
+
+    def _has_finite_clause():
+        """逗号后是否有“主语 + 限定动词”，避免把 In..., Yata yawned and sat...
+        这种完整句误判成介词短语片段。"""
+        text = sentence or ""
+        for m in re.finditer(r"[,，]", text):
+            clause = re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)?", text[m.end():])
+            if _segment_has_finite(clause):
+                return True
+        return False
+
+    # 片段判断：整句以介词开头、没有助动词/情态动词、也没有主语代词，
+    # 且逗号后没有“主语 + 限定动词”时，才按旁白片段处理。
     fragment_mode = (
         low[0] in FRAG_START
         and not any(w in AUX_BE or w in AUX_HAVE or w in MODALS for w in low)
         and not any(w in SUBJ_PRON for w in low)
+        and not _has_finite_clause()
     )
     PREPS = {"in", "with", "by", "on", "at", "from", "of", "over", "under",
              "across", "through", "around", "beneath", "above", "below",

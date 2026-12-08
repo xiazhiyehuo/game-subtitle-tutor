@@ -26,6 +26,17 @@ class GrammarTests(unittest.TestCase):
         self.assertIn("drench → drenched", "；".join(r["verbs"]))
         self.assertIn("过去分词", "；".join(r["verbs"]))
 
+    def test_fronted_pp_with_real_subject_and_verbs(self):
+        r = analyze_english(
+            "In the activity room, Yata yawned and sat on the chair with her legs crossed, expressionless.",
+            ["yawned", "sat"],
+        )
+        self.assertIn("一般过去时", r["tense"])
+        self.assertNotIn("片段", r["tense"])
+        joined = "；".join(r["verbs"])
+        self.assertIn("yawn → yawned（过去式）", joined)
+        self.assertIn("sit → sat（过去式）", joined)
+
     def test_simple_past(self):
         r = analyze_english("The door opened at midnight.", ["opened"])
         self.assertIn("一般过去时", r["tense"])
