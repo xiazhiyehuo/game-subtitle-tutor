@@ -294,6 +294,7 @@ MENU_NOISE = ("DAILY ACTIVITY", "Shift /100", "今日活跃度", "消耗100毫�
 OCR_FIXES = (("血肉的案白", "血肉的窠臼"), ("血肉的寞白", "血肉的窠臼"),
              ("血肉的窠白", "血肉的窠臼"), ("八哭", "八咫"))
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
 
 DEFAULT_GLOSSARY = {
     "指挥官": "Commander",
@@ -1173,6 +1174,51 @@ class Translator:
         )
         return parse_example_reply(content)
 
+    def _repair_cjk_runs(self, en):
+        """模型偶尔把句尾中文原样留在译文里；逐段让模型只译这几个字。"""
+        if not CJK_RE.search(en):
+            return en
+        system = (
+            "下面这句英文里混入了一段中文。把这段中文译成自然英文，用来替换它。"
+            "只输出这段中文的英文，不要重复整句，不要解释，不要汉字。"
+            "如果是动作，按整句时态翻译；如果是名词，用自然的名词短语。"
+        )
+        count = 0
+
+        def repl(m):
+            nonlocal count
+            if count >= 3:
+                return m.group(0)
+            count += 1
+            phrase = m.group(0)
+            user = f"英文句子：{en}\n中文片段：{phrase}"
+            try:
+                out = self._chat(
+                    [
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": user},
+                    ],
+                    json_mode=False,
+                    temperature=0.0,
+                    num_predict=60,
+                )
+            except Exception:
+                return phrase
+            out = (out or "").strip().strip('"').strip("'").strip("。．，,！!？?；;：: ")
+            if not out or CJK_RE.search(out):
+                return phrase
+            before = en[:m.start()]
+            after = en[m.end():]
+            lead = " " if before and before[-1:].isalnum() else ""
+            tail = " " if after and after[0:1].isalnum() else ""
+            return lead + out + tail
+
+        en = CJK_RUN_RE.sub(repl, en)
+        en = (en.replace("。", ".").replace("，", ",")
+                .replace("！", "!").replace("？", "?"))
+        en = re.sub(r"\s+([.,!?;:])", r"\1", en)
+        return re.sub(r"\s+", " ", en).strip()
+
     def translate(self, text, context=None):
         # 中文引号会让模型在 JSON 字符串里输出未转义的 "，直接把 JSON 截断；
         # 送给模型前统一换成单引号，显示仍用原文。
@@ -1208,6 +1254,7 @@ class Translator:
                 pass
         # 兜底：模型仍把最常见的中文实词留在句子里时，直接换成英文
         en = clean_english(data.get("en") or "")
+        en = self._repair_cjk_runs(en)
         if en.startswith("'") and not en.endswith("'"):
             en += "'"
         data["en"] = en

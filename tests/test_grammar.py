@@ -5,7 +5,7 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from app import analyze_english, clean_english, clean_notes  # noqa: E402
+from app import analyze_english, clean_english, clean_notes, Translator  # noqa: E402
 
 
 class GrammarTests(unittest.TestCase):
@@ -58,6 +58,14 @@ class GrammarTests(unittest.TestCase):
             notes[0], "集体昏迷事件 → the mass fainting incident"
         )
         self.assertEqual(notes[1], "御园学院 → Imperial Garden Academy")
+
+    def test_repair_cjk_run_with_fragment_translation(self):
+        t = Translator.__new__(Translator)
+        t._chat = lambda *args, **kwargs: "take life"
+        self.assertEqual(
+            t._repair_cjk_runs("it could夺去生命。"),
+            "it could take life.",
+        )
 
     def test_past_perfect(self):
         r = analyze_english(
