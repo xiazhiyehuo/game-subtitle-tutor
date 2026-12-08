@@ -47,6 +47,7 @@ WARN_FG = "#ffb86b"
 DEFAULT_CFG = {
     "region": None,
     "model": "qwen2.5:7b-instruct",
+    "fallback_model": "qwen2.5vl:3b",
     "ollama": "http://127.0.0.1:11434",
     "font_size": 17,
     "note_size": 12,
@@ -440,7 +441,7 @@ speak spend spread steal strike strip swim teach throw wake wear win write withd
 evacuate advance retreat devour linger cross consume swallow protect survive destroy infect corrupt
 awaken escape rescue save defend attack pursue capture release arrive return leave stay wait hurry
 move reach enter open close lock fire kill die live breathe remember love fear hope believe trust
-need want try fail search explore approach glance chase check look watch listen touch carry receive fix clean wash cook drink walk jump
+need want try fail search explore approach glance chase check look watch listen touch carry receive fix clean wash cook drink walk jump step
 climb travel follow guide hide cover turn change remain seem appear happen exist belong decide plan
 prepare promise refuse accept allow order command warn explain describe report announce confirm deny
 admit agree argue discuss join repeat finish continue start stop end rise sink hang drop lift push
@@ -550,6 +551,8 @@ def analyze_english(sentence, verb_words=None):
             with_e = lw[:-1]
             if with_e in VERB_E_BASES or with_e in VERBS:
                 return with_e, "过去式"
+            if len(lw) > 4 and lw[-3] == lw[-4]:
+                return lw[:-3], "过去式"
             return plain, "过去式"
         if lw.endswith("ing") and len(lw) > 4:
             return lw[:-3], "现在分词"
@@ -639,6 +642,13 @@ def analyze_english(sentence, verb_words=None):
                 return _it[3]
         return ""
 
+    def _with_complex(idx):
+        """with + 名词 + 分词；中间出现主语代词就说明 with 只是状语。"""
+        for k in range(max(0, idx - 5), idx):
+            if low[k] == "with":
+                return not any(w in SUBJ_PRON for w in low[k + 1:idx])
+        return False
+
     items = []  # (index, surface, base, form)
     for i, w in enumerate(tokens):
         lw = low[i]
@@ -658,7 +668,7 @@ def analyze_english(sentence, verb_words=None):
             prev = low[max(0, i - 4):i]
             if any(p in ("have", "has", "had", "be", "been", "is", "are", "was", "were") for p in prev):
                 form = "过去分词"
-            elif "with" in low[max(0, i - 5):i]:
+            elif "with" in low[max(0, i - 3):i]:
                 # with + 名词 + 过去分词（with 复合结构），不是一般过去时
                 form = "过去分词"
             elif fragment_mode and form in ("过去式", "过去分词"):
@@ -680,7 +690,7 @@ def analyze_english(sentence, verb_words=None):
                     prev = low[max(0, i - 5):i]
                     if any(p in ("have", "has", "had", "be", "been", "is", "are", "was", "were") for p in prev):
                         form = "过去分词"
-                    elif "with" in prev:
+                    elif _with_complex(i):
                         # with + 名词 + 过去分词（with 复合结构），不是一般过去时
                         form = "过去分词"
                     elif (all(p in ("even", "if", "once", "when", "though", "although",
@@ -706,7 +716,7 @@ def analyze_english(sentence, verb_words=None):
                     prev = low[max(0, i - 5):i]
                     if any(p in ("have", "has", "had", "be", "been", "is", "are", "was", "were") for p in prev):
                         form = "过去分词"
-                    elif "with" in prev:
+                    elif _with_complex(i):
                         form = "过去分词"
                     elif fragment_mode:
                         form = "过去分词·作定语"
@@ -1190,10 +1200,10 @@ class Translator:
         self.cfg = cfg
         self.glossary = load_glossary()
 
-    def _chat(self, messages, json_mode=True, temperature=0.1, num_predict=260):
+    def _chat(self, messages, json_mode=True, temperature=0.1, num_predict=260, model=None):
         base = self.cfg["ollama"].rstrip("/")
         payload = {
-            "model": self.cfg["model"],
+            "model": model or self.cfg["model"],
             "messages": messages,
             "stream": False,
             "keep_alive": "30m",
@@ -1246,9 +1256,9 @@ class Translator:
     def _clean_translate(self, text):
         """主提示词把箭头/重复写进译文时，用更简单的任务重译一次。"""
         system = (
-            "把用户给出的中文游戏台词译成一句自然、地道的英文。必须保留原句的让步语气"
-            "（“就连…也…”用 even 表达）和比喻（“凝聚而成的影子”用 formed/condensed from 表达），"
+            "把用户给出的中文游戏台词译成一句自然、地道的英文。保留原句的语气和比喻，"
             "不要简化掉修饰语。\n"
+            "不要添加原文没有的意象、动作或修饰语，不要扩写。\n"
             "再给 2-3 条“中文片段 → 英文对应”，对照必须来自译文实际用词。\n"
             "只输出 JSON：{\"en\": \"...\", \"notes\": [\"中文片段 → 英文对应\"]}。\n"
             "英文译文和对照的右半边都不能出现汉字、箭头或解释。"
@@ -1273,6 +1283,33 @@ class Translator:
         data["verbs"] = []
         data["terms"] = []
         return data
+
+    def _force_translate(self, text):
+        """最后一道兜底：7B 仍吐中文时，换 3B 视觉模型只做这一句翻译。"""
+        system = "Translate Chinese game lines to English. Output English only."
+        user = (
+            "Example: 她挥剑。 -> She swung her sword.\n"
+            f"Now translate: {text}"
+        )
+        models = [None, self.cfg.get("fallback_model", "qwen2.5vl:3b")]
+        for model in models:
+            try:
+                out = self._chat(
+                    [
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": user},
+                    ],
+                    json_mode=False,
+                    temperature=0.0,
+                    num_predict=120,
+                    model=model,
+                )
+            except Exception:
+                continue
+            out = clean_english((out or "").strip().strip('"').strip("'"))
+            if out and not CJK_RE.search(out):
+                return out
+        return ""
 
     def _repair_cjk_runs(self, en):
         """模型偶尔把句尾中文原样留在译文里；逐段让模型只译这几个字。"""
@@ -1368,6 +1405,25 @@ class Translator:
                 notes = data["notes"]
         data["notes"] = notes
         en = self._repair_cjk_runs(en)
+        # 模型有时整句只把专名译成英文，剩下的中文原样返回；
+        # 逐段修复也会被它原样吐回中文，这时改用简化任务整句重译。
+        if CJK_RE.search(en):
+            for _ in range(2):
+                clean = self._clean_translate(text)
+                cand = clean_english((clean or {}).get("en") or "")
+                if not cand or CJK_RE.search(cand):
+                    continue
+                data.update(clean)
+                data["notes"] = clean_notes(clean.get("notes"))
+                en = cand
+                break
+        if CJK_RE.search(en):
+            forced = self._force_translate(text)
+            if forced:
+                en = forced
+                data["notes"] = []
+                data["verbs"] = []
+                data["terms"] = []
         if en.startswith("'") and not en.endswith("'"):
             en += "'"
         data["en"] = en

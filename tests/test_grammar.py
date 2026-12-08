@@ -141,6 +141,21 @@ class GrammarTests(unittest.TestCase):
             en, "Is it the city that's moving, or is this not reality?"
         )
 
+    def test_force_translate_falls_back_to_second_model(self):
+        t = Translator.__new__(Translator)
+        t.cfg = {"model": "qwen2.5:7b-instruct", "fallback_model": "qwen2.5vl:3b"}
+
+        def fake_chat(messages, model=None, **kwargs):
+            if model == "qwen2.5vl:3b":
+                return "Lucia tried to swing her long blade at the mist."
+            return "Lucia试探性地对白雾挥舞长刃。"
+
+        t._chat = fake_chat
+        self.assertEqual(
+            t._force_translate("露西亚尝试性地对白雾挥舞长刃。"),
+            "Lucia tried to swing her long blade at the mist.",
+        )
+
     def test_repair_cjk_run_with_fragment_translation(self):
         t = Translator.__new__(Translator)
         t._chat = lambda *args, **kwargs: "take life."
@@ -206,6 +221,17 @@ class GrammarTests(unittest.TestCase):
         self.assertIn("be → is（系动词）", joined)
         self.assertIn("retreat → retreating（动名词）", joined)
         self.assertIn("survive → surviving（动名词）", joined)
+
+    def test_fronted_participle_then_main_clause(self):
+        r = analyze_english(
+            "Holding the blade horizontally in front of her with alertness, "
+            "she slowly stepped into this overly magnificent city.",
+            ["Holding", "stepped"],
+        )
+        self.assertEqual(r["tense"], "一般过去时（动词用过去式）")
+        joined = "；".join(r["verbs"])
+        self.assertIn("hold → Holding（现在分词）", joined)
+        self.assertIn("step → stepped（过去式）", joined)
 
     def test_initial_participle_and_contraction(self):
         r = analyze_english(
