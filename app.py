@@ -346,6 +346,21 @@ def clean_notes(notes):
     return out
 
 
+def has_broken_english(en):
+    """识别模型把对照/箭头写进译文，或把同一短语重复两遍的坏输出。"""
+    en = en or ""
+    if "->" in en or "→" in en:
+        return True
+    words = re.findall(r"[A-Za-z']+", en.lower())
+    if len(words) < 6:
+        return False
+    for n in (2, 3, 4):
+        for i in range(len(words) - 2 * n + 1):
+            if words[i:i + n] == words[i + n:i + 2 * n]:
+                return True
+    return False
+
+
 # ---------------- 英文语法小工具（规则版，不依赖大模型） ----------------
 AUX_BE = {"am", "is", "are", "was", "were", "be", "been", "being"}
 AUX_HAVE = {"have", "has", "had", "having"}
@@ -1174,6 +1189,37 @@ class Translator:
         )
         return parse_example_reply(content)
 
+    def _clean_translate(self, text):
+        """主提示词把箭头/重复写进译文时，用更简单的任务重译一次。"""
+        system = (
+            "把用户给出的中文游戏台词译成一句自然、地道的英文。必须保留原句的让步语气"
+            "（“就连…也…”用 even 表达）和比喻（“凝聚而成的影子”用 formed/condensed from 表达），"
+            "不要简化掉修饰语。\n"
+            "再给 2-3 条“中文片段 → 英文对应”，对照必须来自译文实际用词。\n"
+            "只输出 JSON：{\"en\": \"...\", \"notes\": [\"中文片段 → 英文对应\"]}。\n"
+            "英文译文和对照的右半边都不能出现汉字、箭头或解释。"
+        )
+        try:
+            content = self._chat(
+                [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": text},
+                ],
+                json_mode=True,
+                temperature=0.0,
+                num_predict=260,
+            )
+            data = parse_json_reply(content)
+        except Exception:
+            return None
+        if not isinstance(data, dict) or not data.get("en"):
+            return None
+        data["en"] = clean_english(data.get("en") or "")
+        data["notes"] = clean_notes(data.get("notes"))
+        data["verbs"] = []
+        data["terms"] = []
+        return data
+
     def _repair_cjk_runs(self, en):
         """模型偶尔把句尾中文原样留在译文里；逐段让模型只译这几个字。"""
         if not CJK_RE.search(en):
@@ -1255,6 +1301,18 @@ class Translator:
                 pass
         # 兜底：模型仍把最常见的中文实词留在句子里时，直接换成英文
         en = clean_english(data.get("en") or "")
+        notes = clean_notes(data.get("notes"))
+        bad_note = any(
+            CJK_RE.search((n.split("→", 1)[1] if "→" in n else ""))
+            for n in notes if isinstance(n, str)
+        )
+        if has_broken_english(en) or bad_note:
+            clean = self._clean_translate(text)
+            if clean:
+                data.update(clean)
+                en = data["en"]
+                notes = data["notes"]
+        data["notes"] = notes
         en = self._repair_cjk_runs(en)
         if en.startswith("'") and not en.endswith("'"):
             en += "'"
@@ -3222,6 +3280,15 @@ class App:
             out = dict(item)
             out["en"] = clean_english(out.get("en", ""))
             out["notes"] = clean_notes(item.get("notes") or [])
+            # 旧缓存里如果还有箭头、重复短语或汉字，直接作废，让上层重新翻译
+            if has_broken_english(out["en"]) or CJK_RE.search(out["en"]):
+                return None
+            bad_note = any(
+                CJK_RE.search((n.split("→", 1)[1] if "→" in n else ""))
+                for n in out["notes"] if isinstance(n, str)
+            )
+            if bad_note:
+                return None
             out["verbs"] = list(item.get("verbs") or [])
             out["terms"] = list(item.get("terms") or [])
             # 语法规则会更新，旧缓存里的分析可能是错的；每次命中都用当前规则重算

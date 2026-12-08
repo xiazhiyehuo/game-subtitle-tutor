@@ -5,7 +5,13 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from app import analyze_english, clean_english, clean_notes, Translator  # noqa: E402
+from app import (  # noqa: E402
+    analyze_english,
+    clean_english,
+    clean_notes,
+    has_broken_english,
+    Translator,
+)
 
 
 class GrammarTests(unittest.TestCase):
@@ -66,6 +72,23 @@ class GrammarTests(unittest.TestCase):
             t._repair_cjk_runs("it could夺去生命。"),
             "it could take life.",
         )
+
+    def test_detect_broken_arrow_and_duplicate(self):
+        self.assertTrue(has_broken_english("a shadow -> a shadow formed"))
+        self.assertTrue(has_broken_english("a shadow a shadow formed by regret"))
+        self.assertFalse(has_broken_english("a shadow formed by regret"))
+
+    def test_clean_translate_uses_simple_json(self):
+        t = Translator.__new__(Translator)
+        t._chat = lambda *args, **kwargs: (
+            '{"en": "Even you now are but a shadow formed from regret.", '
+            '"notes": ["就连现在的你 → Even you now"]}'
+        )
+        out = t._clean_translate("就连现在的你，也不过是懊悔凝聚而成的影子。")
+        self.assertEqual(
+            out["en"], "Even you now are but a shadow formed from regret."
+        )
+        self.assertEqual(out["notes"], ["就连现在的你 → Even you now"])
 
     def test_past_perfect(self):
         r = analyze_english(
