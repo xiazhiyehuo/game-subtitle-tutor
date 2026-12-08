@@ -58,6 +58,15 @@ class GrammarTests(unittest.TestCase):
         )
         self.assertNotIn("昏迷", en)
 
+    def test_clean_quote_and_wrong_weapon_name(self):
+        en = clean_english(
+            "'Hundred Rainbows,' Liv sighed, holding her single-molecule vibration blade.'"
+        )
+        self.assertEqual(
+            en,
+            "'Broken Rainbow,' Liv sighed, holding her single-molecule vibration blade.",
+        )
+
     def test_clean_note_right_side(self):
         notes = clean_notes(["集体昏迷事件 → the集体昏迷事件", "御园学院 → Imperial Garden Academy"])
         self.assertEqual(

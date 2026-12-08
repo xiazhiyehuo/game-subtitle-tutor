@@ -304,6 +304,7 @@ DEFAULT_GLOSSARY = {
     "避难所": "Shelter",
     "八咫": "Yata",
     "希瓦": "Shiva",
+    "断虹": "Broken Rainbow",
     "御园学院": "Imperial Garden Academy",
     "集体昏迷事件": "mass fainting incident",
     "集体昏迷": "mass fainting",
@@ -315,6 +316,21 @@ EN_FIXES = {
     "集体昏迷事件": "mass fainting incident",
     "集体昏迷": "mass fainting",
 }
+
+# 模型已经译错、但错得很稳定的英文，直接纠正
+EN_CORRECTIONS = {
+    "Hundred Rainbows": "Broken Rainbow",
+}
+
+
+def fix_stray_quote(en):
+    """去掉句首引号有、句尾多出来的那一个引号，并清理标点前空格。"""
+    en = (en or "").strip()
+    if len(en) >= 2 and en[0] in "'\"" and en[-1] == en[0] and en.count(en[0]) % 2 == 1:
+        en = en[:-1].rstrip()
+    en = re.sub(r"\s+([.,!?;:])", r"\1", en)
+    en = re.sub(r"([.,!?;:])\1+", r"\1", en)
+    return en.strip()
 
 
 def clean_english(en):
@@ -329,9 +345,12 @@ def clean_english(en):
                 ),
                 en,
             )
+    for wrong, right in EN_CORRECTIONS.items():
+        en = en.replace(wrong, right)
     if CJK_RE.search(en):
         en = en.replace("天地", " world").replace("之人", " people")
-    return re.sub(r"\s+", " ", en).strip()
+    en = re.sub(r"\s+", " ", en).strip()
+    return fix_stray_quote(en)
 
 
 def clean_notes(notes):
@@ -3276,6 +3295,9 @@ class App:
         with self.cache_lock:
             item = self.cache.get(key)
             if not item or not item.get("en"):
+                return None
+            # 含已知错译的旧条目直接作废，重新翻译时才能用上新术语表
+            if any(wrong in (item.get("en") or "") for wrong in EN_CORRECTIONS):
                 return None
             out = dict(item)
             out["en"] = clean_english(out.get("en", ""))
