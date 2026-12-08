@@ -376,6 +376,8 @@ def clean_english(en):
                 r"\1 connected", en, flags=re.I)
     en = re.sub(r"\b(multiple|several|many|two|three|four|five)\s+thought beacon\b",
                 r"\1 thought beacons", en, flags=re.I)
+    # 中文省略号常被模型译成“or. is ...”这种断句，连词后不应有句号
+    en = re.sub(r"\b(or|and|but)\.\s+(?=[a-z])", r"\1 ", en)
     if CJK_RE.search(en):
         en = en.replace("天地", " world").replace("之人", " people")
     en = re.sub(r"\s+", " ", en).strip()

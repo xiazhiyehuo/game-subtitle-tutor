@@ -133,6 +133,14 @@ class GrammarTests(unittest.TestCase):
         self.assertIn("Pyroath frame", en)
         self.assertNotIn("机体", en)
 
+    def test_clean_conjunction_period(self):
+        en = clean_english(
+            "Is it the city that's moving, or. is this not reality?"
+        )
+        self.assertEqual(
+            en, "Is it the city that's moving, or is this not reality?"
+        )
+
     def test_repair_cjk_run_with_fragment_translation(self):
         t = Translator.__new__(Translator)
         t._chat = lambda *args, **kwargs: "take life."
