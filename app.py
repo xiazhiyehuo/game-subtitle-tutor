@@ -244,6 +244,7 @@ def system_prompt(glossary):
         "亲属称谓不要擅自加 my/your/his/her：只有前文明确说话人与对方的关系时才用所有格，"
         "否则按上下文用 the/a，或保留原文的模糊性；不要凭空添加“我的”。"
         "翻译后自查一遍：如果有中式英语、搭配错误或时态不一致，改成更自然的表达再输出。"
+        "时态必须跟原句一致：原句叙述已经发生的事，译文用过去式；不要把过去发生的事改成现在时。"
         "译文必须是纯英文：除术语表里的专有名词外，不要把任何汉字留在译文里；"
         "校训、成语、口号按整体意思译，不要逐字保留中文；"
         "不要把普通中文词（如“天地”“之人”）当成专有名词保留；"
@@ -305,6 +306,14 @@ DEFAULT_GLOSSARY = {
     "八咫": "Yata",
     "希瓦": "Shiva",
     "断虹": "Broken Rainbow",
+    "大迫正男": "Masao Osako",
+    "大迫义弘": "Yoshihiro Osako",
+    "大迫组": "Osako Group",
+    "幸平": "Kohei",
+    "思维信标": "thought beacon",
+    "意识海": "consciousness sea",
+    "意识投射": "consciousness projection",
+    "接入": "connect",
     "御园学院": "Imperial Garden Academy",
     "集体昏迷事件": "mass fainting incident",
     "集体昏迷": "mass fainting",
@@ -315,11 +324,20 @@ EN_FIXES = {
     "御园学院": "Imperial Garden Academy",
     "集体昏迷事件": "mass fainting incident",
     "集体昏迷": "mass fainting",
+    "大迫正男": "Masao Osako",
+    "大迫义弘": "Yoshihiro Osako",
+    "大迫组": "Osako Group",
+    "幸平": "Kohei",
+    "思维信标": "thought beacon",
+    "意识海": "consciousness sea",
+    "意识投射": "consciousness projection",
+    "接入": "connect",
 }
 
 # 模型已经译错、但错得很稳定的英文，直接纠正
 EN_CORRECTIONS = {
     "Hundred Rainbows": "Broken Rainbow",
+    "Hachiman": "Yata",
 }
 
 
@@ -341,12 +359,18 @@ def clean_english(en):
             en = re.sub(
                 re.escape(cn),
                 lambda m, term=en_term: (
-                    (" " if m.string[:m.start()][-1:].isalnum() else "") + term
+                    (" " if m.string[:m.start()][-1:].isalnum() else "")
+                    + term
+                    + (" " if m.string[m.end():][:1].isalnum() else "")
                 ),
                 en,
             )
     for wrong, right in EN_CORRECTIONS.items():
         en = en.replace(wrong, right)
+    en = re.sub(r"\b(be|is|are|was|were|been|being)\s+connect\b",
+                r"\1 connected", en, flags=re.I)
+    en = re.sub(r"\b(multiple|several|many|two|three|four|five)\s+thought beacon\b",
+                r"\1 thought beacons", en, flags=re.I)
     if CJK_RE.search(en):
         en = en.replace("天地", " world").replace("之人", " people")
     en = re.sub(r"\s+", " ", en).strip()
@@ -354,12 +378,16 @@ def clean_english(en):
 
 
 def clean_notes(notes):
-    """对照条的右半边也必须是英文；旧缓存里的残留在这里一起清掉。"""
+    """对照条的右半边也必须是英文；明显断掉的坏对照直接不显示。"""
+    bad_tail = re.compile(r"\b(?:the|a|an|of|to|in|on|at|for|with|by|from)\.(?:\s|$)", re.I)
     out = []
     for note in notes or []:
         if isinstance(note, str) and "→" in note:
             cn, en = note.split("→", 1)
-            out.append(f"{cn.strip()} → {clean_english(en)}")
+            en = clean_english(en)
+            if CJK_RE.search(en) or bad_tail.search(en) or not re.search(r"[A-Za-z]", en):
+                continue
+            out.append(f"{cn.strip()} → {en}")
         else:
             out.append(note)
     return out
@@ -3301,13 +3329,17 @@ class App:
                 return None
             out = dict(item)
             out["en"] = clean_english(out.get("en", ""))
-            out["notes"] = clean_notes(item.get("notes") or [])
+            raw_notes = item.get("notes") or []
+            out["notes"] = clean_notes(raw_notes)
             # 旧缓存里如果还有箭头、重复短语或汉字，直接作废，让上层重新翻译
             if has_broken_english(out["en"]) or CJK_RE.search(out["en"]):
                 return None
+            # 对照条原文里有汉字，或清洗时丢掉了坏对照，也说明旧译文不可靠
+            if len(out["notes"]) != len(raw_notes):
+                return None
             bad_note = any(
                 CJK_RE.search((n.split("→", 1)[1] if "→" in n else ""))
-                for n in out["notes"] if isinstance(n, str)
+                for n in raw_notes if isinstance(n, str)
             )
             if bad_note:
                 return None

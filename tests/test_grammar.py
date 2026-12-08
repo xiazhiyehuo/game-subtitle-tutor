@@ -1,5 +1,6 @@
 import os
 import sys
+import threading
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -10,6 +11,7 @@ from app import (  # noqa: E402
     clean_english,
     clean_notes,
     has_broken_english,
+    App,
     Translator,
 )
 
@@ -73,6 +75,36 @@ class GrammarTests(unittest.TestCase):
             notes[0], "集体昏迷事件 → the mass fainting incident"
         )
         self.assertEqual(notes[1], "御园学院 → Imperial Garden Academy")
+
+    def test_drop_broken_note(self):
+        notes = clean_notes(
+            ["望着手中的 → Looking at the. in his hand", "叹了口气 → sighed"]
+        )
+        self.assertEqual(notes, ["叹了口气 → sighed"])
+
+    def test_cache_invalidates_chinese_note(self):
+        class Dummy:
+            pass
+
+        d = Dummy()
+        d.cache = {
+            "k": {
+                "src": "同样是将别人的信标接入自己的意识海",
+                "en": "After all, even with projecting consciousness, it allows for multiple projecting beacons to be connected simultaneously.",
+                "notes": ["但意识投射允许复数个思维信标同时接入 → it allows for multiple思维信标to be connected simultaneously."],
+                "verbs": [],
+            }
+        }
+        d.cache_lock = threading.Lock()
+        self.assertIsNone(App.cache_get(d, "k"))
+
+    def test_correct_names_and_plural_term(self):
+        en = clean_english(
+            "Even as Hachiman stepped in, multiple thought beacon were connected."
+        )
+        self.assertIn("Yata stepped in", en)
+        self.assertIn("multiple thought beacons", en)
+        self.assertNotIn("Hachiman", en)
 
     def test_repair_cjk_run_with_fragment_translation(self):
         t = Translator.__new__(Translator)
