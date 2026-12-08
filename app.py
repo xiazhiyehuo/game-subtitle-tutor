@@ -338,6 +338,7 @@ EN_FIXES = {
 EN_CORRECTIONS = {
     "Hundred Rainbows": "Broken Rainbow",
     "Hachiman": "Yata",
+    "Tadashi Oki": "Masao Osako",
 }
 
 

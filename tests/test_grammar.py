@@ -105,6 +105,10 @@ class GrammarTests(unittest.TestCase):
         self.assertIn("Yata stepped in", en)
         self.assertIn("multiple thought beacons", en)
         self.assertNotIn("Hachiman", en)
+        self.assertEqual(
+            clean_english("Tadashi Oki moved heavy objects."),
+            "Masao Osako moved heavy objects.",
+        )
 
     def test_repair_cjk_run_with_fragment_translation(self):
         t = Translator.__new__(Translator)
