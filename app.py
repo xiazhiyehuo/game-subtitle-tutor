@@ -31,6 +31,7 @@ GLOSSARY_PATH = os.path.join(BASE_DIR, "glossary.json")
 LOG_DIR = os.path.join(BASE_DIR, "notes")
 CACHE_PATH = os.path.join(BASE_DIR, "translation_cache.json")
 SCRIPT_PATH = os.path.join(BASE_DIR, "剧情原文.txt")
+CET6_PATH = os.path.join(BASE_DIR, "cet6_words.json")
 CACHE_VERSION = 2
 
 BG = "#0c1016"
@@ -71,6 +72,82 @@ def load_glossary():
             pass
     return g
 
+
+def load_cet6():
+    """本地六级词表：word -> {phonetic, meaning}；没有文件时功能自动关闭。"""
+    if not os.path.exists(CET6_PATH):
+        return {}
+    try:
+        with open(CET6_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return {
+                str(k).lower(): v for k, v in data.items()
+                if isinstance(v, dict) and v.get("meaning")
+            }
+    except Exception:
+        pass
+    return {}
+
+
+CET6_WORDS = load_cet6()
+
+
+def _lemma_candidates(word):
+    w = (word or "").lower().strip("'’")
+    if w.endswith("'s") or w.endswith("’s"):
+        w = w[:-2]
+    out = [w]
+    if len(w) > 4 and w.endswith("ies"):
+        out.append(w[:-3] + "y")
+    if len(w) > 4 and w.endswith("es"):
+        out.append(w[:-1])
+        out.append(w[:-2])
+    if len(w) > 3 and w.endswith("s"):
+        out.append(w[:-1])
+    if len(w) > 4 and w.endswith("ed"):
+        base = w[:-2]
+        out += [base, base + "e"]
+        if len(base) > 3 and base[-1] == base[-2]:
+            out.append(base[:-1])
+    if len(w) > 5 and w.endswith("ing"):
+        base = w[:-3]
+        out += [base, base + "e"]
+        if len(base) > 3 and base[-1] == base[-2]:
+            out.append(base[:-1])
+    if len(w) > 4 and w.endswith("ly"):
+        out.append(w[:-2])
+    if len(w) > 4 and w.endswith("er"):
+        out += [w[:-2], w[:-1]]
+    if len(w) > 5 and w.endswith("est"):
+        out.append(w[:-3])
+    # 去重，保持“原形优先”
+    seen = set()
+    return [x for x in out if x and not (x in seen or seen.add(x))]
+
+
+def find_cet6_words(text, limit=5):
+    """从英文译文里挑出六级词；只做词形还原匹配，不调用模型。"""
+    found = []
+    seen = set()
+    for token in re.findall(r"[A-Za-z]+(?:['’][A-Za-z]+)?", text or ""):
+        for cand in _lemma_candidates(token):
+            item = CET6_WORDS.get(cand)
+            if not item:
+                continue
+            key = item.get("word", cand).lower()
+            if key in seen:
+                break
+            seen.add(key)
+            found.append({
+                "word": item.get("word", cand),
+                "phonetic": item.get("phonetic", ""),
+                "meaning": item.get("meaning", ""),
+            })
+            break
+        if len(found) >= limit:
+            break
+    return found
 
 def system_prompt(glossary):
     terms = "；".join(f"{k}={v}" for k, v in glossary.items()) or "（无）"
@@ -746,6 +823,28 @@ def parse_json_reply(s):
     return d
 
 
+def parse_example_reply(s):
+    s = (s or "").strip()
+    if s.startswith("```"):
+        s = re.sub(r"^```[a-zA-Z]*\s*", "", s)
+        s = re.sub(r"\s*```$", "", s)
+    try:
+        d = json.loads(s)
+    except Exception:
+        m = re.search(r"\{.*\}", s, re.S)
+        try:
+            d = json.loads(m.group(0)) if m else {}
+        except Exception:
+            d = {}
+    if not isinstance(d, dict):
+        d = {}
+    return {
+        "example": str(d.get("example", "") or "").strip(),
+        "translation": str(d.get("translation", "") or "").strip(),
+        "usage": str(d.get("usage", "") or "").strip(),
+    }
+
+
 class Ocr:
     def __init__(self):
         from rapidocr_onnxruntime import RapidOCR
@@ -827,24 +926,54 @@ class Translator:
         self.cfg = cfg
         self.glossary = load_glossary()
 
-    def _request(self, text, system_prompt, json_mode=True):
+    def _chat(self, messages, json_mode=True, temperature=0.1, num_predict=260):
         base = self.cfg["ollama"].rstrip("/")
         payload = {
             "model": self.cfg["model"],
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": text},
-            ],
+            "messages": messages,
             "stream": False,
             "keep_alive": "30m",
-            "options": {"temperature": 0.1, "num_predict": 260},
+            "options": {"temperature": temperature, "num_predict": num_predict},
         }
         if json_mode:
             payload["format"] = "json"
         r = requests.post(base + "/api/chat", json=payload, timeout=60)
         r.raise_for_status()
-        content = (r.json().get("message") or {}).get("content") or ""
+        return (r.json().get("message") or {}).get("content") or ""
+
+    def _request(self, text, system_prompt, json_mode=True):
+        content = self._chat(
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": text},
+            ],
+            json_mode=json_mode,
+        )
         return parse_json_reply(content)
+
+    def generate_example(self, word, meaning, source="", sentence=""):
+        system = (
+            "你是大学英语六级写作/阅读例句生成器。给定一个六级单词、中文释义和一句游戏原文，"
+            "写 1 个适合六级阅读或写作语境的英文例句：主题偏学术、社会、校园、科技或心理，"
+            "长度 15-25 个词，必须自然使用该单词或其常见变形；不要照抄游戏原句；"
+            "不要出现中文。再给例句的中文翻译，以及一句不超过 40 字的用法说明"
+            "（常见搭配、语域或易错点）。只输出 JSON："
+            '{"example": "...", "translation": "...", "usage": "..."}'
+        )
+        user = (
+            f"单词：{word}\n释义：{meaning}\n"
+            f"游戏原句（只作背景，不要照抄）：{source or sentence}"
+        )
+        content = self._chat(
+            [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            json_mode=True,
+            temperature=0.4,
+            num_predict=300,
+        )
+        return parse_example_reply(content)
 
     def translate(self, text, context=None):
         # 中文引号会让模型在 JSON 字符串里输出未转义的 "，直接把 JSON 截断；
@@ -1084,6 +1213,16 @@ class Overlay:
         if analysis.get("verbs"):
             lines.append("动词：" + "；".join(analysis["verbs"]))
         lines += ["· " + n for n in notes]
+        if data.get("cet6"):
+            parts = []
+            for item in data["cet6"][:2]:
+                meaning = re.sub(r"\s+", " ", item.get("meaning", ""))
+                if len(meaning) > 46:
+                    meaning = meaning[:44] + "…"
+                parts.append(
+                    f"{item.get('word', '')} {item.get('phonetic', '')} {meaning}"
+                )
+            lines.append("· 六级：" + "；".join(parts))
         if terms:
             lines.append("· 术语：" + "；".join(terms))
         self.lbl_src.configure(text=src)
@@ -1109,6 +1248,210 @@ class Overlay:
 
     def hide(self):
         self.win.withdraw()
+
+
+class Cet6Window:
+    """当前这句里的六级词，以及按需生成的考试风格例句。"""
+
+    def __init__(self, root, app, src, data):
+        self.app = app
+        self.src = src
+        self.data = data
+        self.items = []
+        self.examples = {}
+        self.busy = False
+
+        self.win = tk.Toplevel(root)
+        self.win.title("六级词汇与例句")
+        self.win.configure(bg=BG)
+        self.win.attributes("-topmost", True)
+        vx, vy, vw, vh = virtual_screen()
+        w, h = 780, 560
+        x = vx + max(40, (vw - w) // 2)
+        y = vy + max(40, (vh - h) // 2)
+        self.win.geometry(f"{w}x{h}+{x}+{y}")
+        self.win.minsize(620, 420)
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+
+        self.text = tk.Text(
+            self.win, bg=BG, fg="#dbe4ee", insertbackground="#dbe4ee",
+            font=("Microsoft YaHei UI", 10), wrap="word",
+            padx=16, pady=12, relief="flat", bd=0,
+        )
+        scroll = tk.Scrollbar(self.win, command=self.text.yview)
+        self.text.configure(yscrollcommand=scroll.set)
+        self.text.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+
+        self.text.tag_configure("title", foreground="#ffffff",
+                                font=("Microsoft YaHei UI", 11, "bold"))
+        self.text.tag_configure("src", foreground=SRC_FG,
+                                font=("Microsoft YaHei UI", 10))
+        self.text.tag_configure("en", foreground=EN_FG,
+                                font=("Microsoft YaHei UI", 11, "bold"))
+        self.text.tag_configure("word", foreground="#8fd3ff",
+                                font=("Microsoft YaHei UI", 11, "bold"))
+        self.text.tag_configure("meaning", foreground=NOTE_FG)
+        self.text.tag_configure("example", foreground="#c9f0d0")
+        self.text.tag_configure("usage", foreground=WARN_FG)
+
+        bar = tk.Frame(self.win, bg="#141a22", padx=10, pady=7)
+        bar.pack(side="bottom", fill="x")
+        self.status = tk.Label(
+            bar, text="", bg="#141a22", fg="#9fb3c8",
+            font=("Microsoft YaHei UI", 9),
+        )
+        self.status.pack(side="left")
+
+        def mk(text, cmd):
+            b = tk.Button(
+                bar, text=text, command=cmd, relief="flat", bd=0,
+                bg="#1f2937", fg="#dbe4ee", padx=10, pady=3,
+                activebackground="#2b3a4d", activeforeground="#ffffff",
+                font=("Microsoft YaHei UI", 9),
+            )
+            b.pack(side="right", padx=3)
+            return b
+
+        self.btn_gen = mk("生成例句", self.generate)
+        mk("存例句", self.save)
+        mk("复制", self.copy)
+        mk("关闭", self.close)
+
+        self.refresh(src, data)
+
+    def refresh(self, src, data):
+        self.src = src
+        self.data = data
+        self.items = list(data.get("cet6") or [])[:5]
+        self.examples = {}
+        self.render()
+        self.status.configure(text=f"本地词表命中 {len(self.items)} 个词")
+
+    def render(self):
+        self.text.configure(state="normal")
+        self.text.delete("1.0", "end")
+        self.text.insert("end", "原文\n", "title")
+        self.text.insert("end", (self.src or "") + "\n\n", "src")
+        self.text.insert("end", "英文\n", "title")
+        self.text.insert("end", (self.data.get("en") or "") + "\n\n", "en")
+        if not self.items:
+            self.text.insert("end", "这句没有命中六级词。\n")
+        for i, item in enumerate(self.items, 1):
+            word = item.get("word", "")
+            self.text.insert(
+                "end",
+                f"{i}. {word}  {item.get('phonetic', '')}\n",
+                "word",
+            )
+            self.text.insert(
+                "end",
+                f"   六级释义：{item.get('meaning', '')}\n",
+                "meaning",
+            )
+            ex = self.examples.get(word)
+            if ex:
+                if ex.get("example"):
+                    self.text.insert("end", f"   例句：{ex['example']}\n", "example")
+                if ex.get("translation"):
+                    self.text.insert("end", f"   译文：{ex['translation']}\n", "meaning")
+                if ex.get("usage"):
+                    self.text.insert("end", f"   用法：{ex['usage']}\n", "usage")
+            self.text.insert("end", "\n")
+        self.text.insert(
+            "end",
+            "提示：例句由本地模型按六级阅读/写作语境生成，不是真题；"
+            "生成后可以点「存例句」写进生词本。\n",
+            "usage",
+        )
+        self.text.configure(state="disabled")
+        self.text.see("1.0")
+
+    def generate(self):
+        if self.busy or not self.items:
+            return
+        self.busy = True
+        self.btn_gen.configure(state="disabled", text="生成中…")
+        self.status.configure(text="本地模型生成中，每个词约几秒…")
+        threading.Thread(target=self._generate_worker, daemon=True).start()
+
+    def _generate_worker(self):
+        for item in self.items[:3]:
+            try:
+                ex = self.app.translator.generate_example(
+                    item.get("word", ""),
+                    item.get("meaning", ""),
+                    self.src,
+                    self.data.get("en", ""),
+                )
+            except Exception as e:
+                ex = {"example": "", "translation": "", "usage": "生成失败：" + str(e)[:100]}
+            try:
+                self.win.after(0, self._set_example, item.get("word", ""), ex)
+            except Exception:
+                return
+        try:
+            self.win.after(0, self._finish)
+        except Exception:
+            pass
+
+    def _set_example(self, word, ex):
+        self.examples[word] = ex
+        self.render()
+
+    def _finish(self):
+        self.busy = False
+        try:
+            self.btn_gen.configure(state="normal", text="重新生成")
+        except Exception:
+            pass
+        self.status.configure(text="例句已生成；橙色「用法」是给你记搭配的")
+
+    def save(self):
+        if not self.examples:
+            messagebox.showinfo("六级例句", "先点「生成例句」。", parent=self.win)
+            return
+        try:
+            os.makedirs(LOG_DIR, exist_ok=True)
+            day = datetime.now().strftime("%Y-%m-%d")
+            path = os.path.join(LOG_DIR, f"CET6-{day}.md")
+            first = not os.path.exists(path)
+            with open(path, "a", encoding="utf-8") as f:
+                if first:
+                    f.write(f"# 六级词汇与例句 {day}\n\n")
+                for item in self.items:
+                    word = item.get("word", "")
+                    ex = self.examples.get(word)
+                    if not ex:
+                        continue
+                    f.write(f"## {datetime.now().strftime('%H:%M:%S')}  {word}\n")
+                    f.write(f"- 音标：{item.get('phonetic', '')}\n")
+                    f.write(f"- 六级释义：{item.get('meaning', '')}\n")
+                    f.write(f"- 游戏原句：{self.src}\n")
+                    f.write(f"- 游戏译文：{self.data.get('en', '')}\n")
+                    f.write(f"- 例句：{ex.get('example', '')}\n")
+                    f.write(f"- 例句译文：{ex.get('translation', '')}\n")
+                    f.write(f"- 用法：{ex.get('usage', '')}\n\n")
+            self.status.configure(text=f"已写入 {path}")
+        except Exception as e:
+            messagebox.showerror("六级例句", f"保存失败：{e}", parent=self.win)
+
+    def copy(self):
+        try:
+            content = self.text.get("1.0", "end").strip()
+            self.win.clipboard_clear()
+            self.win.clipboard_append(content)
+            self.win.update()
+            self.status.configure(text="已复制到剪贴板")
+        except Exception:
+            pass
+
+    def close(self):
+        try:
+            self.app.cet6_win = None
+            self.win.destroy()
+        except Exception:
+            pass
 
 
 class Bar:
@@ -1162,6 +1505,7 @@ class Bar:
         mk("副屏", app.move_to_next_monitor)
         mk("预处理", app.open_preprocess)
         mk("复习", app.open_review)
+        mk("六级", app.open_cet6)
         mk("词本", app.open_log)
         mk("资源", app.open_resources)
         mk("×", app.quit)
@@ -2061,6 +2405,9 @@ class App:
         self.region = tuple(self.cfg["region"]) if self.cfg.get("region") else None
         self.last_norm = ""
         self.recent_src = []
+        self.last_src = ""
+        self.last_data = None
+        self.cet6_win = None
         self.job_q = queue.Queue(maxsize=1)
         self.ui_q = queue.Queue()
         self.review = None
@@ -2237,6 +2584,7 @@ class App:
             # 语法规则会更新，旧缓存里的分析可能是错的；每次命中都用当前规则重算
             out["analysis"] = analyze_english(out.get("en", ""), None)
             out["flags"] = quality_flags(out.get("src", ""), out)
+            out["cet6"] = find_cet6_words(out.get("en", ""))
             out["_cached"] = True
             out["_logged"] = bool(item.get("logged"))
         if not out["analysis"]:
@@ -2334,6 +2682,24 @@ class App:
             pass
         self.res = ResourceWindow(self.root, self)
 
+    def open_cet6(self):
+        data = self.last_data
+        if not data:
+            self.bar.set_status("先等一句译文出来")
+            return
+        if not data.get("cet6"):
+            self.bar.set_status("这句没有六级词，换一句试试")
+            return
+        try:
+            if self.cet6_win is not None and self.cet6_win.win.winfo_exists():
+                self.cet6_win.win.deiconify()
+                self.cet6_win.win.lift()
+                self.cet6_win.refresh(self.last_src, data)
+                return
+        except Exception:
+            pass
+        self.cet6_win = Cet6Window(self.root, self, self.last_src, data)
+
     def remember_context(self, text):
         text = (text or "").strip()
         if not text:
@@ -2376,6 +2742,7 @@ class App:
                 data = self.translator.translate(text, context=self.recent_src[-2:])
                 data["analysis"] = analyze_english(data.get("en", ""), data.get("verbs"))
                 data["flags"] = quality_flags(text, data)
+                data["cet6"] = find_cet6_words(data.get("en", ""))
                 if re.search(r"[。！？!?…][\"'”’」』]?$", text.strip()):
                     self.cache_put(norm_key(text), text, data)
                 self.remember_context(text)
@@ -2392,6 +2759,8 @@ class App:
                 break
             if kind == "result":
                 src, data = payload
+                self.last_src = src
+                self.last_data = data
                 self.overlay.show(src, data)
                 if not data.get("_cached") or not data.get("_logged"):
                     self.log(src, data)
@@ -2437,6 +2806,11 @@ class App:
                 f.write("**解析**：\n")
                 for n in (data.get("notes") or []):
                     f.write(f"- {n}\n")
+                for item in (data.get("cet6") or [])[:3]:
+                    f.write(
+                        f"- 六级：{item.get('word', '')} {item.get('phonetic', '')} "
+                        f"{item.get('meaning', '')}\n"
+                    )
                 for t in (data.get("terms") or []):
                     if isinstance(t, dict) and t.get("cn"):
                         f.write(f"- 术语：{t.get('cn')} = {t.get('en', '')}\n")
