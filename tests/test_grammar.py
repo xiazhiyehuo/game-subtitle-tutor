@@ -82,6 +82,10 @@ class GrammarTests(unittest.TestCase):
         )
         self.assertEqual(notes, ["叹了口气 → sighed"])
 
+    def test_drop_truncated_chinese_note(self):
+        notes = clean_notes(["黎明微 → Dawn light", "黎明微醺 → Dawn light"])
+        self.assertEqual(notes, ["黎明微醺 → Dawn light"])
+
     def test_cache_invalidates_chinese_note(self):
         class Dummy:
             pass

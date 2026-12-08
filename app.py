@@ -388,14 +388,18 @@ def clean_english(en):
 def clean_notes(notes):
     """对照条的右半边也必须是英文；明显断掉的坏对照直接不显示。"""
     bad_tail = re.compile(r"\b(?:the|a|an|of|to|in|on|at|for|with|by|from)\.(?:\s|$)", re.I)
+    bad_cn_tail = set("微的地得很更最又还也都就才在把被让使对向从与和及或而且但却竟居然")
     out = []
     for note in notes or []:
         if isinstance(note, str) and "→" in note:
             cn, en = note.split("→", 1)
+            cn = cn.strip()
+            if len(cn) >= 2 and cn[-1] in bad_cn_tail:
+                continue
             en = clean_english(en)
             if CJK_RE.search(en) or bad_tail.search(en) or not re.search(r"[A-Za-z]", en):
                 continue
-            out.append(f"{cn.strip()} → {en}")
+            out.append(f"{cn} → {en}")
         else:
             out.append(note)
     return out
