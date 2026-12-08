@@ -61,7 +61,7 @@ class GrammarTests(unittest.TestCase):
 
     def test_repair_cjk_run_with_fragment_translation(self):
         t = Translator.__new__(Translator)
-        t._chat = lambda *args, **kwargs: "take life"
+        t._chat = lambda *args, **kwargs: "take life."
         self.assertEqual(
             t._repair_cjk_runs("it could夺去生命。"),
             "it could take life.",

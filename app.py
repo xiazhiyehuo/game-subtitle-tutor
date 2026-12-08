@@ -1204,7 +1204,7 @@ class Translator:
                 )
             except Exception:
                 return phrase
-            out = (out or "").strip().strip('"').strip("'").strip("。．，,！!？?；;：: ")
+            out = (out or "").strip().strip('"').strip("'").strip("。．，,！!？?；;：: .")
             if not out or CJK_RE.search(out):
                 return phrase
             before = en[:m.start()]
@@ -1217,6 +1217,7 @@ class Translator:
         en = (en.replace("。", ".").replace("，", ",")
                 .replace("！", "!").replace("？", "?"))
         en = re.sub(r"\s+([.,!?;:])", r"\1", en)
+        en = re.sub(r"([.,!?;:])\1+", r"\1", en)
         return re.sub(r"\s+", " ", en).strip()
 
     def translate(self, text, context=None):
