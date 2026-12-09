@@ -10,6 +10,7 @@ from app import (  # noqa: E402
     analyze_english,
     clean_english,
     clean_notes,
+    find_cet6_words,
     has_broken_english,
     word_pos,
     App,
@@ -324,6 +325,22 @@ class GrammarTests(unittest.TestCase):
         self.assertEqual(word_pos("vt. 放弃；n. 放任"), "v./n.")
         self.assertEqual(word_pos("n. 州；a. 国家的"), "n./adj.")
         self.assertEqual(word_pos("没有词性"), "")
+        self.assertEqual(word_pos("养育， 培育， 滋养 (n&vt.)"), "n./v.")
+
+    def test_vocab_scan_includes_late_words_and_full_dict(self):
+        sentence = (
+            "Nurture Zone 368 has a permanent population of no more than 300, "
+            "and is a settlement nestled in a basin surrounded by mountains—"
+            "so small that it can barely be called a town."
+        )
+        words = [item["word"].lower() for item in find_cet6_words(sentence, 8)]
+        self.assertIn("barely", words)
+        self.assertIn("population", words)
+        self.assertIn("basin", words)
+        self.assertIn("surround", words)
+        self.assertNotIn("zone", words)
+        top = [item["word"].lower() for item in find_cet6_words(sentence, 4)]
+        self.assertIn("barely", top)
 
     def test_filter_note_drops_long_duplicated_phrase(self):
         note = ("手中那柄单分子振动刃「断虹」 → in his hand the single-molecule "

@@ -219,11 +219,15 @@ def word_pos(meaning):
     def one(tok):
         return pmap.get(tok.lower().strip("."), "")
 
-    m = re.search(r"\(([a-zA-Z.]+)\)\s*$", text)
+    m = re.search(r"\(([a-zA-Z&./]+)\)\s*$", text)
     if m:
-        got = one(m.group(1))
-        if got:
-            return got
+        found = []
+        for tok in re.split(r"[&/]+", m.group(1)):
+            got = one(tok)
+            if got and got not in found:
+                found.append(got)
+        if found:
+            return "/".join(found[:3])
     found = []
     for tok in re.findall(r"(?:^|[；;]\s*)([a-zA-Z]{1,5})\.\s", text):
         got = one(tok)
@@ -239,14 +243,19 @@ def word_pos(meaning):
 
 
 def find_cet6_words(text, limit=5):
-    """从英文译文里挑出六级词；只做词形还原匹配，不调用模型。"""
+    """从英文译文里挑词；先查核心词表，再补完整词表，只做词形还原匹配。"""
+    full = get_cet_full()
     found = []
     seen = set()
-    for token in re.findall(r"[A-Za-z]+(?:['’][A-Za-z]+)?", text or ""):
+    tokens = re.findall(r"[A-Za-z]+(?:['’][A-Za-z]+)?", text or "")
+    for i, token in enumerate(tokens):
+        # 句中大写词多半是专名/术语，不混进普通词汇表
+        if i > 0 and token[:1].isupper():
+            continue
         for cand in _lemma_candidates(token):
             if cand in CET6_SKIP:
                 continue
-            item = CET6_WORDS.get(cand)
+            item = CET6_WORDS.get(cand) or full.get(cand)
             if not item:
                 continue
             key = item.get("word", cand).lower()
@@ -258,11 +267,22 @@ def find_cet6_words(text, limit=5):
                 "phonetic": item.get("phonetic", ""),
                 "meaning": item.get("meaning", ""),
                 "pos": word_pos(item.get("meaning", "")),
+                "_order": len(found),
             })
             break
-        if len(found) >= limit:
-            break
-    return found
+
+    def vocab_rank(item):
+        p = item.get("pos", "")
+        if "adv." in p:
+            return 0
+        if "adj." in p:
+            return 1
+        if "v." in p:
+            return 2
+        return 3
+
+    found.sort(key=lambda item: (vocab_rank(item), item.pop("_order")))
+    return found[:limit]
 
 def system_prompt(glossary):
     terms = "；".join(f"{k}={v}" for k, v in glossary.items()) or "（无）"
@@ -1882,7 +1902,7 @@ class Overlay:
         lines += ["· " + n for n in notes]
         if data.get("cet6"):
             parts = []
-            for item in data["cet6"][:2]:
+            for item in data["cet6"][:4]:
                 pos = item.get("pos") or word_pos(item.get("meaning", ""))
                 parts.append(
                     f"{item.get('word', '')} {item.get('phonetic', '')} ({pos})"
@@ -1990,7 +2010,7 @@ class Cet6Window:
     def refresh(self, src, data):
         self.src = src
         self.data = data
-        self.items = list(data.get("cet6") or [])[:5]
+        self.items = list(data.get("cet6") or [])[:8]
         cards = getattr(self.app, "word_cards", {}) or {}
         self.examples = {
             item.get("word", ""): cards[item.get("word", "").lower()]
@@ -3672,7 +3692,7 @@ class App:
             # 语法规则会更新，旧缓存里的分析可能是错的；每次命中都用当前规则重算
             out["analysis"] = analyze_english(out.get("en", ""), None)
             out["flags"] = quality_flags(out.get("src", ""), out)
-            out["cet6"] = find_cet6_words(out.get("en", ""))
+            out["cet6"] = find_cet6_words(out.get("en", ""), limit=8)
             out["_cached"] = True
             out["_logged"] = bool(item.get("logged"))
         if not out["analysis"]:
@@ -3840,7 +3860,7 @@ class App:
                 verbs_hint = data.get("verbs") or None
                 data["analysis"] = analyze_english(data.get("en", ""), verbs_hint)
                 data["flags"] = quality_flags(text, data)
-                data["cet6"] = find_cet6_words(data.get("en", ""))
+                data["cet6"] = find_cet6_words(data.get("en", ""), limit=8)
                 if re.search(r"[。！？!?…][\"'”’」』]?$", text.strip()):
                     self.cache_put(norm_key(text), text, data)
                 self.remember_context(text)
@@ -3904,7 +3924,7 @@ class App:
                 f.write("**解析**：\n")
                 for n in (data.get("notes") or []):
                     f.write(f"- {n}\n")
-                for item in (data.get("cet6") or [])[:3]:
+                for item in (data.get("cet6") or [])[:5]:
                     pos = item.get("pos") or word_pos(item.get("meaning", ""))
                     f.write(
                         f"- 词汇：{item.get('word', '')} {item.get('phonetic', '')}"
