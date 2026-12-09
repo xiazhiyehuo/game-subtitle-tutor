@@ -259,6 +259,45 @@ def vocab_meaning(meaning, limit=18):
     return text
 
 
+BASIC_VERB_BASES = {
+    "be", "have", "do", "go", "come", "make", "take", "give", "get", "look",
+    "use", "work", "want", "ask", "know", "think", "see", "tell", "leave",
+    "put", "meet", "hold", "let", "mean", "feel", "try", "turn", "start",
+    "show", "hear", "play", "run", "move", "live", "keep", "bring", "happen",
+    "write", "sit", "stand", "lose", "pay", "seem", "set", "end", "face",
+    "add", "offer", "carry", "win", "talk", "walk", "help", "pass", "pick",
+    "watch", "order", "warm", "rest", "miss", "answer", "stop", "like", "love",
+    "open", "close", "study", "learn", "read", "speak", "say", "call", "name",
+    "dress", "wash", "clean", "cook", "eat", "drink", "sleep", "wake", "visit",
+    "build", "break", "choose", "catch", "teach", "send", "spend", "ride",
+    "drive", "climb", "dance", "sing", "paint", "count", "compare", "record",
+}
+
+
+def _fallback_verb_token(token, lookup):
+    """词表没收录时，识别常见 -ed/-ied 动词变形，先放进词汇小窗，不编音标和释义。"""
+    w = (token or "").lower().strip("'’")
+    base = None
+    if len(w) > 4 and w.endswith("ied"):
+        base = w[:-3] + "y"
+    elif len(w) > 4 and w.endswith("ed"):
+        b = w[:-2]
+        candidates = [b, b + "e"]
+        if len(b) > 3 and b[-1] == b[-2]:
+            candidates.append(b[:-1])
+        base = next((c for c in candidates if c.isalpha() and len(c) >= 3), None)
+    if not base or base in lookup or base in BASIC_VERB_BASES:
+        return None
+    return {
+        "word": token,
+        "phonetic": "",
+        "meaning": "",
+        "pos": "v.",
+        "_fallback": True,
+        "_lemma": base,
+    }
+
+
 def find_cet6_words(text, limit=5):
     """从英文译文里挑词；先查核心词表，再补完整词表，只做词形还原匹配。"""
     full = get_cet_full()
@@ -269,12 +308,14 @@ def find_cet6_words(text, limit=5):
         # 句中大写词多半是专名/术语，不混进普通词汇表
         if i > 0 and token[:1].isupper():
             continue
+        matched = False
         for cand in _lemma_candidates(token):
             if cand in CET6_SKIP:
                 continue
             item = CET6_WORDS.get(cand) or full.get(cand)
             if not item:
                 continue
+            matched = True
             key = item.get("word", cand).lower()
             if key in seen:
                 break
@@ -287,8 +328,18 @@ def find_cet6_words(text, limit=5):
                 "_order": len(found),
             })
             break
+        if not matched:
+            fb = _fallback_verb_token(token, full)
+            if fb:
+                key = fb["word"].lower()
+                if key not in seen:
+                    seen.add(key)
+                    fb["_order"] = len(found)
+                    found.append(fb)
 
     def vocab_rank(item):
+        if item.get("_fallback"):
+            return 4
         p = item.get("pos", "")
         if "adv." in p:
             return 0
@@ -299,6 +350,9 @@ def find_cet6_words(text, limit=5):
         return 3
 
     found.sort(key=lambda item: (vocab_rank(item), item.pop("_order")))
+    for item in found:
+        item.pop("_fallback", None)
+        item.pop("_lemma", None)
     return found[:limit]
 
 def system_prompt(glossary):

@@ -347,6 +347,7 @@ class GrammarTests(unittest.TestCase):
         self.assertIn("population", words)
         self.assertIn("basin", words)
         self.assertIn("surround", words)
+        self.assertIn("nestled", words)
         self.assertNotIn("zone", words)
         top = [item["word"].lower() for item in find_cet6_words(sentence, 4)]
         self.assertIn("barely", top)
