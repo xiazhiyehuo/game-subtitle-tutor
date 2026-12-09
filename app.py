@@ -242,6 +242,23 @@ def word_pos(meaning):
     return "/".join(found[:3])
 
 
+def vocab_meaning(meaning, limit=18):
+    """剥掉词典释义里的词性标记，只留给浮窗看的中文释义。"""
+    text = (meaning or "").strip()
+    text = re.sub(r"\s*\([^)]*\)\s*$", "", text).strip()
+    parts = []
+    for seg in re.split(r"[；;]", text):
+        seg = re.sub(r"^[a-zA-Z]{1,5}\.\s*", "", seg).strip()
+        seg = seg.replace(" ", "").replace(",", "，")
+        seg = re.sub(r"，+", "，", seg).strip("，")
+        if seg:
+            parts.append(seg)
+    text = parts[0] if parts else ""
+    if len(text) > limit:
+        text = text[:limit] + "…"
+    return text
+
+
 def find_cet6_words(text, limit=5):
     """从英文译文里挑词；先查核心词表，再补完整词表，只做词形还原匹配。"""
     full = get_cet_full()
@@ -1904,10 +1921,13 @@ class Overlay:
             parts = []
             for item in data["cet6"][:4]:
                 pos = item.get("pos") or word_pos(item.get("meaning", ""))
-                parts.append(
-                    f"{item.get('word', '')} {item.get('phonetic', '')} ({pos})"
-                    if pos else f"{item.get('word', '')} {item.get('phonetic', '')}"
-                )
+                meaning = vocab_meaning(item.get("meaning", ""))
+                head = f"{item.get('word', '')} {item.get('phonetic', '')}".strip()
+                if pos:
+                    head += f" ({pos})"
+                if meaning:
+                    head += f" {meaning}"
+                parts.append(head)
             lines.append("· 词汇：" + "；".join(parts))
         if terms:
             lines.append("· 术语：" + "；".join(terms))
@@ -3926,10 +3946,13 @@ class App:
                     f.write(f"- {n}\n")
                 for item in (data.get("cet6") or [])[:5]:
                     pos = item.get("pos") or word_pos(item.get("meaning", ""))
-                    f.write(
-                        f"- 词汇：{item.get('word', '')} {item.get('phonetic', '')}"
-                        f"{' (' + pos + ')' if pos else ''}\n"
-                    )
+                    meaning = vocab_meaning(item.get("meaning", ""), limit=40)
+                    line = f"- 词汇：{item.get('word', '')} {item.get('phonetic', '')}".strip()
+                    if pos:
+                        line += f" ({pos})"
+                    if meaning:
+                        line += f" {meaning}"
+                    f.write(line + "\n")
                 for t in (data.get("terms") or []):
                     if isinstance(t, dict) and t.get("cn"):
                         f.write(f"- 术语：{t.get('cn')} = {t.get('en', '')}\n")

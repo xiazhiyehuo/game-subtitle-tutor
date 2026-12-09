@@ -12,6 +12,7 @@ from app import (  # noqa: E402
     clean_notes,
     find_cet6_words,
     has_broken_english,
+    vocab_meaning,
     word_pos,
     App,
     Translator,
@@ -326,6 +327,14 @@ class GrammarTests(unittest.TestCase):
         self.assertEqual(word_pos("n. 州；a. 国家的"), "n./adj.")
         self.assertEqual(word_pos("没有词性"), "")
         self.assertEqual(word_pos("养育， 培育， 滋养 (n&vt.)"), "n./v.")
+        self.assertEqual(
+            vocab_meaning("仅仅， 只不过， 几乎不 (adv.)"),
+            "仅仅，只不过，几乎不",
+        )
+        self.assertEqual(vocab_meaning("n. 人口, 人口数"), "人口，人口数")
+        self.assertEqual(
+            vocab_meaning("vt. 包围, 环绕, 围绕；n. 围绕物"), "包围，环绕，围绕"
+        )
 
     def test_vocab_scan_includes_late_words_and_full_dict(self):
         sentence = (
